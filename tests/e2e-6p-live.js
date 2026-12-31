@@ -53,7 +53,7 @@ async function checkLayout(page, label) {
     const app = document.getElementById("app");
     const handRows = document.getElementById("handRows");
     const felt = document.getElementById("tableFelt");
-    const cards = Array.from(document.querySelectorAll("#handRows .hand-card"));
+    const cards = Array.from(document.querySelectorAll("#handRows .pcard"));
     const appRect = app.getBoundingClientRect();
     const feltRect = felt.getBoundingClientRect();
     const handRect = handRows.getBoundingClientRect();
@@ -174,8 +174,8 @@ async function main() {
           }
           return n;
         });
-        const cardCount = await phones[0].page.$$eval("#handRows .hand-card", (els) => els.length);
-        if (playedCount >= 3 && cardCount >= 18) {
+        const cardCount = await phones[0].page.$$eval("#handRows .pcard", (els) => els.length);
+        if (playedCount >= 4 && cardCount >= 18) {
           await phones[0].page.screenshot({ path: "/workspace/shengji-online-6p-game.png" });
           console.log(`Saved /workspace/shengji-online-6p-game.png (seats with played cards: ${playedCount}, hand: ${cardCount})`);
           capturedGameShot = true;
@@ -196,7 +196,8 @@ async function main() {
       // Drive each human phone (pass declare, bury 6 cards, play via Hint+Play, continue trick)
       for (let i = 0; i < phones.length; i++) {
         const p = phones[i].page;
-        await p.evaluate(() => {
+        await p.evaluate((allowCont) => {
+          window.__allowContinue = allowCont;
           // 1. Pass declare if declareBar is visible
           const passBtn = document.querySelector("#declareBar .act-secondary");
           if (passBtn && !document.getElementById("declareBar").classList.contains("hidden")) {
@@ -206,9 +207,9 @@ async function main() {
           // 2. Bury 6 cards if btnBuryConfirm is visible
           const buryBtn = document.getElementById("btnBuryConfirm");
           if (buryBtn) {
-            const selected = document.querySelectorAll("#handRows .hand-card.selected").length;
+            const selected = document.querySelectorAll("#handRows .pcard.selected").length;
             if (selected < 6) {
-              const cards = Array.from(document.querySelectorAll("#handRows .hand-card:not(.selected)"));
+              const cards = Array.from(document.querySelectorAll("#handRows .pcard:not(.selected)"));
               for (let k = 0; k < 6 - selected && k < cards.length; k++) {
                 cards[cards.length - 1 - k].click();
               }
@@ -217,10 +218,10 @@ async function main() {
             if (b2 && !b2.disabled) b2.click();
             return;
           }
-          // 3. Continue trick if button is visible
+          // 3. Continue trick if button is visible (only after game screenshot is captured)
           const btns = Array.from(document.querySelectorAll("#actionButtons button"));
           const contBtn = btns.find((b) => b.textContent.includes("继续") || b.textContent.includes("Continue"));
-          if (contBtn && !contBtn.disabled) {
+          if (contBtn && !contBtn.disabled && window.__allowContinue) {
             contBtn.click();
             return;
           }
@@ -234,7 +235,7 @@ async function main() {
             );
             if (p2 && !p2.disabled) p2.click();
           }
-        });
+        }, capturedGameShot);
       }
 
       await sleep(220);
