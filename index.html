@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#0d4a2d" />
   <title>升级联机版 · Sheng Ji Online — Judy Builds Apps</title>
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link rel="stylesheet" href="./styles.css?v=20261231-voice1" />
+  <link rel="stylesheet" href="./styles.css?v=20261231-voice2" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -47,9 +47,11 @@
           <button type="button" class="voice-btn voice-spk-btn" id="btnVoiceSpeaker">🔊 声音开</button>
           <button type="button" class="voice-btn voice-leave-btn" id="btnVoiceLeave">退出语音</button>
         </div>
+        <button type="button" class="voice-btn voice-enable-btn hidden" id="btnVoiceEnableSound">🔊 点击开启声音</button>
         <span class="voice-peer-count hidden" id="voicePeerCount"></span>
       </div>
       <div class="wechat-voice-hint hidden" id="wechatVoiceHint">检测到微信内置浏览器，语音功能请点右上角「在Safari中打开」</div>
+      <pre class="voice-debug hidden" id="voiceDebug" aria-live="off"></pre>
     </div>
 
     <!-- Entry Screen (Create / Join Room) -->
@@ -277,6 +279,6 @@
     </div>
   </div>
 
-  <script type="module" src="./src/ui/app.js?v=20261231-voice1"></script>
+  <script type="module" src="./src/ui/app.js?v=20261231-voice2"></script>
 </body>
 </html>

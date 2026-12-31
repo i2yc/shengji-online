@@ -2512,3 +2512,25 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
 .app-shell.short-screen .voice-bar { padding: 3px 6px; }
 .app-shell.very-short-screen .voice-bar { padding: 2px 6px; }
 .app-shell.very-short-screen .voice-btn { font-size: 10.5px; padding: 2.5px 8px; }
+
+.voice-enable-btn {
+  background: linear-gradient(135deg, #b45309, #92400e);
+  border-color: rgba(251, 191, 36, 0.75);
+  animation: voicePulse 1.4s ease-in-out infinite;
+}
+@keyframes voicePulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }
+.voice-debug {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 42vh;
+  overflow: auto;
+  font: 10px/1.35 ui-monospace, Menlo, Consolas, monospace;
+  color: #d1fae5;
+  background: rgba(0, 0, 0, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+}

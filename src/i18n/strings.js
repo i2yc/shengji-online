@@ -96,6 +96,8 @@ export const STRINGS = {
     voiceInCall: (n) => `${n}人在语音`,
     wechatHint: "检测到微信内置浏览器，语音请点右上角「在Safari中打开」",
     voiceTipSafari: "提示：iPhone 请在 Safari 中打开以使用语音",
+    voiceEnableSound: "🔊 点击开启声音",
+    voiceSpeakerHint: "听不到对方？请调高音量、关闭静音键，并确认声音从扬声器播放",
     footer: "© 2026 Judy Builds Apps · 升级联机版 · 免费无广告",
     errors: {
       room_not_found: "找不到这个房间号",
@@ -214,6 +216,19 @@ export const STRINGS = {
     roomModalTitle: "Room & Players",
     settingsModalTitle: "Game Settings",
     rulesModalTitle: "Sheng Ji Rules",
+    voiceJoin: "🎙 Join Voice",
+    voiceJoining: "Connecting…",
+    voiceRejoin: "🎙 Tap to Rejoin Voice",
+    voiceMicOn: "🎙 Mic On",
+    voiceMicMuted: "🔇 Muted",
+    voiceSpkOn: "🔊 Sound On",
+    voiceSpkOff: "🔈 Sound Off",
+    voiceLeave: "Leave",
+    voiceInCall: (n) => n + " in voice",
+    wechatHint: "WeChat browser detected — tap ••• and choose Open in Safari for voice chat",
+    voiceTipSafari: "Tip: open in Safari on iPhone for voice chat",
+    voiceEnableSound: "🔊 Tap to enable sound",
+    voiceSpeakerHint: "Can't hear others? Turn up the volume, turn off silent mode, and use the speaker",
     footer: "© 2026 Judy Builds Apps · Sheng Ji Online · Free & Ad-free",
     errors: {
       room_not_found: "Room code not found",
@@ -237,6 +252,9 @@ export const STRINGS = {
       cannot_kick_self: "The host cannot remove themselves",
       seat_changed: "The player's seat or game state changed. Please try again.",
       nickname_online: "A player with this nickname is online. Use your original device or join with another nickname.",
+      voice_permission_denied: "Microphone permission denied. Please allow microphone access in Safari settings.",
+      voice_unsupported: "Voice chat is not supported in this browser. Please open in Safari.",
+      voice_failed: "Could not start voice chat. Please check microphone permission and retry.",
     },
     rulesHtml: `
       <p><strong>4 Players, 2 Decks (108 cards):</strong> Opposite seats are partners (South/North vs East/West). Empty seats can be filled with AI bots.</p>

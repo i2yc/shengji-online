@@ -119,6 +119,11 @@ function renderVoiceBar() {
   const leaveBtn = el("btnVoiceLeave");
   const countEl = el("voicePeerCount");
   const wechatEl = el("wechatVoiceHint");
+  const enableBtn = el("btnVoiceEnableSound");
+  if (enableBtn) {
+    enableBtn.classList.toggle("hidden", !(voice.joined && voice.playbackBlocked && voice.speakerOn));
+    enableBtn.textContent = S().voiceEnableSound;
+  }
 
   const inVoiceCount = roomState.seats.filter((s) => s.type === "human" && s.connected && s.voiceJoined).length;
 
@@ -1516,11 +1521,42 @@ function init() {
       silentAuto: false,
     });
     if (ok) setVoiceWanted(roomCode, true);
+    unlockAudio();
+    voice.retryPlayback(true);
   };
   el("btnVoiceJoin").addEventListener("click", doJoinVoice);
   el("btnVoiceRejoin").addEventListener("click", doJoinVoice);
   el("btnVoiceMute").addEventListener("click", () => voice.toggleMute());
   el("btnVoiceSpeaker").addEventListener("click", () => voice.toggleSpeaker());
+  el("btnVoiceEnableSound").addEventListener("click", () => {
+    unlockAudio();
+    voice.retryPlayback(true);
+  });
+  // Hidden diagnostics: open with ?debug=voice, or tap the "N人在语音" count 5 times.
+  const debugEnabledByUrl = new URLSearchParams(location.search).get("debug") === "voice";
+  let debugVisible = debugEnabledByUrl;
+  let debugTaps = [];
+  let debugTimer = null;
+  const refreshDebug = async () => {
+    const panel = el("voiceDebug");
+    if (!panel) return;
+    panel.classList.toggle("hidden", !debugVisible || !roomState);
+    if (!debugVisible) return;
+    panel.textContent = await voice.getDiagnostics();
+  };
+  if (debugEnabledByUrl) setInterval(refreshDebug, 1000);
+  el("voicePeerCount").addEventListener("click", () => {
+    const now = Date.now();
+    debugTaps = debugTaps.filter((t) => now - t < 2500);
+    debugTaps.push(now);
+    if (debugTaps.length >= 5) {
+      debugTaps = [];
+      debugVisible = !debugVisible;
+      if (debugTimer) clearInterval(debugTimer);
+      debugTimer = debugVisible ? setInterval(refreshDebug, 1000) : null;
+      refreshDebug();
+    }
+  });
   el("btnVoiceLeave").addEventListener("click", () => {
     if (roomCode) setVoiceWanted(roomCode, false);
     voice.leave({ notifyServer: true });
