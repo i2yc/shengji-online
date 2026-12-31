@@ -181,12 +181,8 @@ async function main(){
   await host.waitForSelector('#modalSeatList [data-kick-seat="'+friend.seat+'"]');
   await host.click('#modalSeatList [data-kick-seat="'+friend.seat+'"]');
   await host.waitForFunction(s=>window.latestRoomState.seats[s].type==="bot",{},friend.seat);
-  await host.waitForFunction((s,count)=>{
-    const m=window.latestRoomState.match;
-    if(beforePhaseBury(m,s)) return false;
-    return m.hand.handCounts[s]<count || m.hand.handCounts[s]===25;
-    function beforePhaseBury(m,s){return m.phase==="bury"&&m.hand.dealer===s;}
-  },{timeout:15000},friend.seat,before.match.hand.myHand.length);
+  await host.waitForFunction((s,count)=>window.latestRoomState.match.hand.handCounts[s]<count,
+    {timeout:15000},friend.seat,before.match.hand.myHand.length);
   const after=await state(host);
   if(before.match.phase==="bury") assert.equal(after.match.hand.handCounts[friend.seat],33-8);
   else assert.ok(after.match.hand.handCounts[friend.seat]<before.match.hand.myHand.length);

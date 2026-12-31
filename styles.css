@@ -2268,3 +2268,13 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
   gap: 6px;
   margin-left: 6px;
 }
+
+.seat-player-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+}
+.seat-player-row .seat-card-name { min-width: 0; flex: 1; }
+.seat-player-row .kick-btn { flex-shrink: 0; padding: 4px 8px; }

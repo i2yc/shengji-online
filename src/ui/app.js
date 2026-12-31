@@ -747,10 +747,12 @@ function renderLobby() {
     }
 
     if (roomState.isHost && !isMine && s.type === "human") {
-      const actions = document.createElement("div");
-      actions.className = "seat-card-actions";
-      actions.appendChild(createKickButton(s));
-      card.appendChild(actions);
+      const name = card.querySelector(".seat-card-name");
+      const row = document.createElement("div");
+      row.className = "seat-player-row";
+      name.replaceWith(row);
+      row.appendChild(name);
+      row.appendChild(createKickButton(s));
     }
 
     if (roomState.isHost && s.type !== "human") {
