@@ -56,6 +56,7 @@ function storeSet(key, value) {
   } catch {}
 }
 
+let selectedCreateMode = 4;
 let lang = storeGet(STORAGE_LANG) || "zh";
 let soundEnabled = storeGet(STORAGE_SOUND) !== "false";
 
