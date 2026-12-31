@@ -196,10 +196,18 @@ function showEntryError(msg) {
 
 function clearEntryError() {
   el("entryError").classList.add("hidden");
+  el("removedNotice")?.remove();
 }
 
 function showGameError(key) {
   const msg = S().errors[key] || key;
+  if (roomState?.status === "lobby") {
+    const lobbyError = el("lobbyError");
+    lobbyError.textContent = msg;
+    lobbyError.classList.remove("hidden");
+    setTimeout(() => lobbyError.classList.add("hidden"), 3000);
+    return;
+  }
   const toast = el("errorToast");
   if (!toast) return;
   toast.textContent = msg;
@@ -289,6 +297,10 @@ async function joinRoomByCode(rawCode, existingToken = null) {
       }
       break;
     }
+    if (data?.error === "removed_by_host") {
+      removedFromRoom(code);
+      return;
+    }
     if (data?.error === "room_not_found") clearRoomToken(code);
     showEntryError(S().errors[data?.error] || data?.error || S().errors.network);
     renderAll();
@@ -337,6 +349,24 @@ function enterRoom(code, token) {
   connectWs();
 }
 
+function showRemovedNotice() {
+  let notice = el("removedNotice");
+  if (!notice) {
+    notice = document.createElement("div");
+    notice.id = "removedNotice";
+    notice.className = "error-inline";
+    notice.setAttribute("role", "alert");
+    el("entryView").insertBefore(notice, el("returnRoomCard"));
+  }
+  notice.textContent = lang === "zh" ? "你已被房主移出房间" : "You were removed by the host";
+}
+
+function removedFromRoom(code) {
+  clearRoomToken(code);
+  resetToHome();
+  showRemovedNotice();
+}
+
 function resetToHome(keepUrlCode = null) {
   disconnectSocket();
   roomCode = null;
@@ -379,8 +409,17 @@ async function checkUnavailableRoom() {
   const code = roomCode;
   const token = playerToken;
   try {
-    const resp = await fetch(`${API_BASE}/api/rooms/${code}/info`);
+    const resp = await fetch(`${API_BASE}/api/rooms/${code}/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    const data = await resp.json().catch(() => ({}));
     if (roomCode !== code || playerToken !== token) return;
+    if (data.error === "removed_by_host") {
+      removedFromRoom(code);
+      return;
+    }
     if (resp.status === 404) {
       clearRoomToken(code);
       resetToHome(code);
@@ -431,6 +470,10 @@ function connectWs() {
     } catch {
       return;
     }
+    if (msg.type === "kicked") {
+      removedFromRoom(roomCode);
+      return;
+    }
     if (msg.type === "state") {
       updateRoomUrl(msg.code);
       handleStateUpdate(msg);
@@ -444,6 +487,10 @@ function connectWs() {
   socket.onclose = (ev) => {
     if (ws !== socket) return;
     ws = null;
+    if (ev.code === 4003 || ev.reason === "kicked") {
+      removedFromRoom(roomCode);
+      return;
+    }
     if (ev.reason === "replaced") {
       // Another tab/browser took over this seat; don't make the two fight.
       resetToHome();
@@ -585,6 +632,7 @@ function renderConnectionIndicator() {
 function renderAll() {
   renderStaticTexts();
   renderConnectionIndicator();
+  if (el("removedNotice")) showRemovedNotice();
 
   const inRoom = !!roomState;
   const previousRoom = lastSavedRoom();
@@ -629,6 +677,33 @@ function renderAll() {
   if (inGame) renderGameTable();
 }
 
+function createKickButton(s) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "mini-pill kick-btn";
+  btn.dataset.kickSeat = String(s.seat);
+  btn.textContent = lang === "zh" ? "踢出" : "Remove";
+  btn.setAttribute("aria-label", (lang === "zh" ? "踢出 " : "Remove ") + s.name);
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!roomState?.isHost || s.seat === roomState.mySeat) return;
+    const status = roomState.status;
+    const target = roomState.seats[s.seat];
+    if (target.connected || s.connected) {
+      const prompt = lang === "zh"
+        ? "确定把 " + s.name + " 踢出房间吗？"
+        : "Remove " + s.name + " from the room?";
+      if (!window.confirm(prompt)) return;
+    }
+    sendMsg({
+      type: "kick_player", seat: s.seat, name: s.name, status,
+      ...(s.playerId ? { playerId: s.playerId } : {}),
+    });
+    closeModal();
+  });
+  return btn;
+}
+
 function renderLobby() {
   el("lobbyCode").textContent = roomState.code;
   const url = inviteUrl(roomState.code);
@@ -669,6 +744,13 @@ function renderLobby() {
 
     if (s.type === "empty") {
       card.addEventListener("click", () => sendMsg({ type: "pick_seat", seat: sIdx }));
+    }
+
+    if (roomState.isHost && !isMine && s.type === "human") {
+      const actions = document.createElement("div");
+      actions.className = "seat-card-actions";
+      actions.appendChild(createKickButton(s));
+      card.appendChild(actions);
     }
 
     if (roomState.isHost && s.type !== "human") {
@@ -776,6 +858,12 @@ function renderGameTable() {
         sendMsg({ type: "bot_takeover", seat: sIdx, enabled: !seatInfo.botTakeover });
       });
       nameEl.appendChild(tb);
+    }
+
+    // Show an immediate removal action beside offline players; the room menu
+    // also offers removal for online players without covering the table.
+    if (roomState.isHost && v !== 0 && seatInfo.type === "human" && !seatInfo.connected) {
+      nameEl.appendChild(createKickButton(seatInfo));
     }
 
     el(`vdealer${v}`).classList.toggle("hidden", !isDealer);
@@ -1096,6 +1184,9 @@ function openRoomModal() {
     row.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.07);font-size:13px;";
     const statusText = s.type === "bot" ? S().botTag : s.connected ? S().connected : S().offlineTag;
     row.innerHTML = `<span>${S().seatDirs[s.seat]} · ${s.name || S().emptySeat} (${statusText})</span>`;
+    const actions = document.createElement("div");
+    actions.className = "room-player-actions";
+    row.appendChild(actions);
     if (canManageOfflineSeat(s)) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -1105,7 +1196,10 @@ function openRoomModal() {
         sendMsg({ type: "bot_takeover", seat: s.seat, enabled: !s.botTakeover });
         closeModal();
       });
-      row.appendChild(btn);
+      actions.appendChild(btn);
+    }
+    if (roomState.isHost && s.type === "human" && s.seat !== roomState.mySeat) {
+      actions.appendChild(createKickButton(s));
     }
     list.appendChild(row);
   }

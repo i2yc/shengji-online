@@ -2,6 +2,8 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   createRoomState,
+  kickPlayer,
+  wasRemoved,
   joinRoom,
   markConnected,
   markDisconnected,
@@ -154,6 +156,9 @@ export class ShengjiRoom extends DurableObject {
       if (body.name !== undefined && typeof body.name !== "string") {
         return Response.json({ ok: false, error: "invalid_name" }, { status: 400 });
       }
+      if (wasRemoved(this.room, body.token)) {
+        return Response.json({ ok: false, error: "removed_by_host" }, { status: 403 });
+      }
       const token =
         typeof body.token === "string" && findSeatByToken(this.room, body.token) !== -1
           ? body.token
@@ -166,6 +171,15 @@ export class ShengjiRoom extends DurableObject {
       await this.scheduleAlarm();
       this.broadcastState();
       return Response.json(res);
+    }
+
+    if (request.method === "POST" && url.pathname === "/session") {
+      if (!this.room) return Response.json({ ok: false, error: "room_not_found" }, { status: 404 });
+      const body = await request.json().catch(() => ({}));
+      if (wasRemoved(this.room, body.token)) {
+        return Response.json({ ok: false, error: "removed_by_host" });
+      }
+      return Response.json({ ok: findSeatByToken(this.room, body.token) !== -1 });
     }
 
     // 4. WebSocket upgrade (Hibernation API)
@@ -204,6 +218,11 @@ export class ShengjiRoom extends DurableObject {
     return new Response("Not found", { status: 404 });
   }
 
+  notifyRemoved(ws) {
+    this.sendJson(ws, { type: "kicked" });
+    try { ws.close(4003, "kicked"); } catch {}
+  }
+
   async webSocketMessage(ws, message) {
     if (!this.room) {
       ws.close(1000, "room_expired");
@@ -211,6 +230,10 @@ export class ShengjiRoom extends DurableObject {
     }
     const att = ws.deserializeAttachment();
     if (!att || !att.token) return;
+    if (findSeatByToken(this.room, att.token) === -1) {
+      if (wasRemoved(this.room, att.token)) this.notifyRemoved(ws);
+      return;
+    }
     if (typeof message !== "string" || message.length > MAX_MSG_BYTES) {
       this.sendJson(ws, { type: "error", error: "message_too_large" });
       return;
@@ -229,6 +252,21 @@ export class ShengjiRoom extends DurableObject {
 
     const now = Date.now();
     let res = { ok: true };
+
+    if (msg.type === "kick_player") {
+      const kicked = kickPlayer(this.room, att.token, msg.seat, now, {
+        name: msg.name, status: msg.status, playerId: msg.playerId,
+      });
+      if (!kicked.ok) {
+        this.sendJson(ws, { type: "error", error: kicked.error });
+        return;
+      }
+      this.saveRoom();
+      for (const socket of this.ctx.getWebSockets(kicked.removedToken)) this.notifyRemoved(socket);
+      await this.scheduleAlarm();
+      this.broadcastState();
+      return;
+    }
 
     switch (msg.type) {
       case "pick_seat":

@@ -114,7 +114,12 @@ function declKey(o) {
   return `${o.suit}:${o.strength}`;
 }
 
+export function wasRemoved(room, token) {
+  return typeof token === "string" && (room.removedPlayers || []).some((p) => p.token === token);
+}
+
 export function joinRoom(room, name, token, preferredSeat = null, now = Date.now()) {
+  if (wasRemoved(room, token)) return { ok: false, error: "removed_by_host" };
   room.lastActivityAt = now;
   const cleanName = sanitizeName(name);
 
@@ -172,6 +177,7 @@ export function joinRoom(room, name, token, preferredSeat = null, now = Date.now
     type: "human",
     name: assignedName,
     token,
+    playerId: crypto.randomUUID(),
     connected: true,
     disconnectedAt: null,
     botTakeover: false,
@@ -327,6 +333,49 @@ export function setBotTakeover(room, token, targetSeat, enabled, now = Date.now(
   emitEvent(room, { type: "bot_takeover", seat: targetSeat, enabled: s.botTakeover, name: s.name });
   scheduleIfBotTurn(room, now);
   return { ok: true };
+}
+
+export function kickPlayer(room, token, targetSeat, now = Date.now(), expected = {}) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+    return { ok: false, error: "invalid_seat" };
+  }
+  const s = room.seats[targetSeat];
+  if (s.type !== "human") return { ok: false, error: "not_human" };
+  if (s.token === room.hostToken) return { ok: false, error: "cannot_kick_self" };
+  if ((expected.name !== undefined && expected.name !== s.name) ||
+      (expected.status !== undefined && expected.status !== room.status) ||
+      (expected.playerId !== undefined && expected.playerId !== s.playerId)) {
+    return { ok: false, error: "seat_changed" };
+  }
+
+  const removedToken = s.token;
+  room.removedPlayers = [...(room.removedPlayers || []), {
+    token: removedToken, name: s.name, seat: targetSeat, removedAt: now,
+  }];
+  room.seats[targetSeat] = room.status === "lobby"
+    ? { seat: targetSeat, type: "empty", name: "", token: null, connected: false, disconnectedAt: null, botTakeover: false }
+    : { seat: targetSeat, type: "bot", name: SEAT_BOT_NAMES[targetSeat], token: null, connected: true, disconnectedAt: null, botTakeover: false };
+  room.lastActivityAt = now;
+
+  const t = room.timers;
+  if (room.status === "playing" && room.match) {
+    if (room.match.phase === "dealing" && t.declarePauseUntil != null && t.declarePauseBy === targetSeat) {
+      t.declarePauseUntil = null;
+      t.declarePauseBy = null;
+      t.nextDealAt = now + 150;
+    } else if (room.match.phase === "declare_wait" && !anyConnectedHumanCanDeclare(room, t.declarePassedSeats)) {
+      finalizeDeclarePhase(room, now);
+    } else if (t.trickPauseUntil != null) {
+      const active = room.seats.filter((p) => p.type === "human" && p.connected && !p.botTakeover);
+      if (t.trickContinueSeats.length > 0 && active.every((p) => t.trickContinueSeats.includes(p.seat))) {
+        clearTrickPause(room, now);
+      }
+    }
+    scheduleIfBotTurn(room, now);
+  }
+  emitEvent(room, { type: "player_kicked", seat: targetSeat, name: s.name });
+  return { ok: true, removedToken, seat: targetSeat };
 }
 
 export function startGame(room, token, now = Date.now(), rng = Math.random) {
@@ -794,6 +843,7 @@ export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
     connected: s.connected,
     disconnectedAt: s.disconnectedAt,
     botTakeover: s.botTakeover,
+    ...(s.playerId ? { playerId: s.playerId } : {}),
     isHost: s.token != null && s.token === room.hostToken,
   }));
 

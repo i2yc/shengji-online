@@ -2245,3 +2245,26 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
   box-sizing: border-box;
 }
 .app-shell .action-buttons { margin-left: auto; }
+
+.kick-btn {
+  color: #ffb4ad;
+  border-color: rgba(255, 130, 120, 0.65);
+  background: rgba(160, 45, 40, 0.3);
+  font-weight: 700;
+  min-height: 30px;
+  padding: 4px 12px;
+  white-space: nowrap;
+}
+.seat-name .kick-btn {
+  min-height: 22px;
+  padding: 1px 6px;
+  margin-left: 4px;
+}
+.room-player-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: 6px;
+}

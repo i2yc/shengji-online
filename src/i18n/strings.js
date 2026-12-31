@@ -95,6 +95,9 @@ export const STRINGS = {
       err_must_follow_pair: "有对子必须跟对子",
       err_must_follow_tractor: "有拖拉机必须跟拖拉机",
       network: "网络连接失败，请稍后重试",
+      removed_by_host: "你已被房主移出房间",
+      cannot_kick_self: "房主不能踢出自己",
+      seat_changed: "玩家座位或游戏状态已变化，请重试",
       nickname_online: "该昵称已有玩家在线。请回原设备操作，或换一个昵称加入。",
     },
     rulesHtml: `
@@ -199,6 +202,9 @@ export const STRINGS = {
       err_must_follow_pair: "Must follow with a pair",
       err_must_follow_tractor: "Must follow with a tractor",
       network: "Network error — please try again",
+      removed_by_host: "You were removed by the host",
+      cannot_kick_self: "The host cannot remove themselves",
+      seat_changed: "The player's seat or game state changed. Please try again.",
       nickname_online: "A player with this nickname is online. Use your original device or join with another nickname.",
     },
     rulesHtml: `
