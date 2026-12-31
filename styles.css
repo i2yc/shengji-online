@@ -1829,12 +1829,11 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
 }
 .text-input:focus { border-color: var(--gold); }
 .code-input {
-  text-transform: uppercase;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-weight: 800;
-  letter-spacing: 4px;
+  letter-spacing: 0;
   text-align: center;
-  font-size: 20px;
+  font-size: 17px;
+  min-width: 0;
 }
 .join-row {
   display: flex;
@@ -2545,3 +2544,8 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
 .spectator-dock-info { font-size: 12px; line-height: 1.35; flex: 1; }
 .spectator-chip-hud { font-size: 11px; }
 .join-row { flex-wrap: wrap; }
+
+.lobby-code-box > div:first-child { min-width: 0; flex: 1; }
+.lobby-code-big { overflow-wrap: anywhere; }
+.lobby-code-big.custom-room-name { font-size: 24px; letter-spacing: 1px; }
+#roomChip { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

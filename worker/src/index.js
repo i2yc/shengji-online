@@ -1,10 +1,11 @@
 // Cloudflare Worker entrypoint for Sheng Ji Online (升级联机版).
 // Routes room creation, join, info, and WebSocket upgrades to per-room Durable Objects.
+import { parseRoomName, decodeRoomPath } from "../../src/roomNames.js";
+
 export { ShengjiRoom } from "./room.js";
 
 const ALLOWED_ORIGIN = "https://i2yc.github.io";
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // No 0/O/1/I
-const ROOM_CODE_RE = /^[A-Z2-9]{4,6}$/;
 
 function generateRoomCode(len = 4) {
   const bytes = new Uint8Array(len);
@@ -71,7 +72,26 @@ export default {
 
     // POST /api/rooms -> create a new room with a unique 4-char code
     if (request.method === "POST" && url.pathname === "/api/rooms") {
-      const body = await request.json().catch(() => ({}));
+      const parsedBody = await request.json().catch(() => ({}));
+      const body = parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody) ? parsedBody : {};
+      const custom = body.roomName;
+      if (custom !== undefined && custom !== null && !(typeof custom === "string" && custom.trim() === "")) {
+        const parsed = parseRoomName(custom);
+        if (!parsed.ok) {
+          return withCors(Response.json({ ok: false, error: "invalid_room_name" }, { status: 400 }), origin);
+        }
+        const stub = env.SHENGJI_ROOMS.getByName(parsed.code);
+        const resp = await stub.fetch("https://room.internal/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: parsed.code, roomName: parsed.display, name: body.name || "", numPlayers: body.numPlayers === 6 ? 6 : 4 }),
+        });
+        if (resp.status === 409) {
+          await resp.body?.cancel();
+          return withCors(Response.json({ ok: false, error: "room_name_taken" }, { status: 409 }), origin);
+        }
+        return withCors(resp, origin);
+      }
       for (let attempt = 0; attempt < 6; attempt++) {
         const code = generateRoomCode(4);
         const stub = env.SHENGJI_ROOMS.getByName(code);
@@ -91,11 +111,12 @@ export default {
     }
 
     // /api/rooms/:code/(info|join|ws)
-    const match = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]{4,6})\/(info|join|session|voice-ice|ws)$/);
+    const match = url.pathname.match(/^\/api\/rooms\/([^/]+)\/(info|join|session|voice-ice|ws)$/);
     if (match) {
-      const code = match[1].toUpperCase();
+      const parsed = decodeRoomPath(match[1]);
+      const code = parsed.code;
       const action = match[2];
-      if (!ROOM_CODE_RE.test(code)) {
+      if (!parsed.ok) {
         return withCors(
           Response.json({ ok: false, error: "invalid_room_code" }, { status: 400 }),
           origin

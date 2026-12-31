@@ -1,7 +1,9 @@
 // Cloudflare Durable Object (SQLite-backed) with WebSocket Hibernation API.
 import { DurableObject } from "cloudflare:workers";
+import { canonicalRoomCode, parseRoomName } from "../../src/roomNames.js";
 import {
   createRoomState,
+  ROOM_IDLE_TTL_MS,
   kickPlayer,
   wasRemoved,
   joinRoom,
@@ -180,18 +182,33 @@ export class ShengjiRoom extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
 
+    // Free expired rooms even if the cleanup alarm has not run yet.
+    if (url.pathname !== "/create" && this.isExpired()) {
+      this.cleanupRoom();
+    }
+
     // 1. Create room
     if (request.method === "POST" && url.pathname.endsWith("/create")) {
       const body = await request.json().catch(() => ({}));
-      const code = String(body.code || "").toUpperCase();
+      const code = canonicalRoomCode(body.code || "");
+      let roomName;
+      if (body.roomName !== undefined) {
+        const parsed = parseRoomName(body.roomName);
+        if (!parsed.ok || parsed.code !== code) {
+          return Response.json({ ok: false, error: "invalid_room_name" }, { status: 400 });
+        }
+        roomName = parsed.display;
+      }
+      if (this.isExpired()) this.cleanupRoom();
       if (this.room) {
         return Response.json({ ok: false, error: "room_exists" }, { status: 409 });
       }
       const hostToken = crypto.randomUUID();
       this.room = createRoomState(code, body.name || "房主", hostToken, Date.now(), body.numPlayers === 6 ? 6 : 4);
+      if (roomName !== undefined) this.room.roomName = roomName;
       this.saveRoom();
       await this.scheduleAlarm();
-      return Response.json({ ok: true, code, seat: 0, token: hostToken });
+      return Response.json({ ok: true, code, ...(roomName !== undefined ? { roomName } : {}), seat: 0, token: hostToken });
     }
 
     // 2. Room info (lightweight check before join)
@@ -202,6 +219,7 @@ export class ShengjiRoom extends DurableObject {
       return Response.json({
         ok: true,
         code: this.room.code,
+        roomName: this.room.roomName || this.room.code,
         status: this.room.status,
         numPlayers: this.room.seats.length,
         seats: this.room.seats.map((s) => ({
@@ -521,18 +539,28 @@ export class ShengjiRoom extends DurableObject {
     await this.webSocketClose(ws, 1011, "error");
   }
 
+  isExpired(now = Date.now()) {
+    return !!this.room && now - this.room.lastActivityAt >= ROOM_IDLE_TTL_MS;
+  }
+
+  cleanupRoom() {
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(1000, "room_expired");
+      } catch {}
+    }
+    this.room = null;
+    this.rateBuckets.clear();
+    this.voiceRateBuckets.clear();
+    this.ctx.storage.sql.exec("DELETE FROM room_state");
+  }
+
   async alarm() {
     if (!this.room) return;
     const now = Date.now();
     const { changed, expired } = tickRoom(this.room, now);
     if (expired) {
-      for (const ws of this.ctx.getWebSockets()) {
-        try {
-          ws.close(1000, "room_expired");
-        } catch {}
-      }
-      this.room = null;
-      this.ctx.storage.sql.exec("DELETE FROM room_state");
+      this.cleanupRoom();
       return;
     }
     if (changed) {

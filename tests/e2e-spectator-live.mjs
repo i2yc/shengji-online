@@ -11,7 +11,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitDeploy() {
   for (let i = 0; i < 40; i++) {
     const t = await (await fetch(APP_URL + "?_=" + Date.now(), { cache: "no-store" })).text();
-    if (t.includes("20261231-spec1")) return;
+    if (t.includes("20261231-name1")) return;
     await sleep(3000);
   }
   throw new Error("deploy not live");

@@ -4,7 +4,7 @@ import { webkit, chromium, devices } from "/workspace/pw-webkit/node_modules/pla
 import assert from "node:assert/strict";
 
 const APP_URL = "https://i2yc.github.io/shengji-online/";
-const TAG = process.env.DEPLOY_TAG || "20261231-spec1";
+const TAG = process.env.DEPLOY_TAG || "20261231-name1";
 const CHROME_HOST = process.env.CHROME_HOST === "1";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

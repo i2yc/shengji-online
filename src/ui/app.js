@@ -12,6 +12,7 @@ import {
   buildLegalFollow,
 } from "../engine/index.js";
 import { STRINGS } from "../i18n/strings.js";
+import { canonicalRoomCode, parseRoomName } from "../roomNames.js?v=20261231-name1";
 import {
   unlockAudio,
   playCardSound,
@@ -30,7 +31,7 @@ const STORAGE_LANG = "shengji_online_lang";
 const STORAGE_SOUND = "shengji_online_sound";
 const STORAGE_TOKENS = "shengji_online_tokens_v1";
 const STORAGE_LAST_ROOM = "shengji_online_last_room_v1";
-const ROOM_CODE_RE = /^[A-Z2-9]{4,6}$/;
+const ROOM_CODE_RE = { test: (value) => parseRoomName(value || "").ok };
 const memoryStorage = new Map();
 
 function storeGet(key) {
@@ -61,7 +62,7 @@ let selectedCreateMode = 4;
 const speakingSeats = new Set();
 
 function voicePrefKey(code) {
-  return `shengji_voice_wanted_${String(code || "").toUpperCase()}`;
+  return `shengji_voice_wanted_${String(code || "") ? canonicalRoomCode(code) : ""}`;
 }
 function getVoiceWanted(code) {
   try { return sessionStorage.getItem(voicePrefKey(code)) === "1"; } catch { return false; }
@@ -201,7 +202,31 @@ const el = (id) => document.getElementById(id);
 const S = () => STRINGS[lang];
 
 function roomTokenKey(code) {
-  return "shengji_online_token_" + code.toUpperCase();
+  return "shengji_online_token_" + canonicalRoomCode(code);
+}
+
+// Keep canonical keys compatible with tokens saved by existing rooms.
+function rememberRoomName(code, display) {
+  if (!code || !display) return;
+  const key = "shengji_online_room_name_" + canonicalRoomCode(code);
+  if (storeGet(key) !== display) storeSet(key, display);
+}
+
+function storedRoomName(code) {
+  if (!code) return code;
+  return storeGet("shengji_online_room_name_" + canonicalRoomCode(code)) || code;
+}
+
+function roomDisplayName(state = roomState) {
+  return state ? (state.roomName || state.code) : "";
+}
+
+function escapeRoomName(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+function roomApiUrl(code, action) {
+  return API_BASE + "/api/rooms/" + encodeURIComponent(canonicalRoomCode(code)) + "/" + action;
 }
 
 function loadTokens() {
@@ -214,7 +239,7 @@ function loadTokens() {
 }
 
 function saveRoomToken(code, token) {
-  code = code.toUpperCase();
+  code = canonicalRoomCode(code);
   const map = loadTokens();
   map[code] = token;
   storeSet(STORAGE_TOKENS, JSON.stringify(map));
@@ -224,14 +249,15 @@ function saveRoomToken(code, token) {
 
 function getRoomToken(code) {
   if (!code) return null;
-  code = code.toUpperCase();
+  code = canonicalRoomCode(code);
   return storeGet(roomTokenKey(code)) || loadTokens()[code] || null;
 }
 
 function clearRoomToken(code) {
-  code = code.toUpperCase();
+  code = canonicalRoomCode(code);
   const map = loadTokens();
   delete map[code];
+  storeSet("shengji_online_room_name_" + code, null);
   storeSet(STORAGE_TOKENS, JSON.stringify(map));
   storeSet(roomTokenKey(code), null);
   if (storeGet(STORAGE_LAST_ROOM) === code) storeSet(STORAGE_LAST_ROOM, null);
@@ -247,7 +273,7 @@ function lastSavedRoom() {
 
 function updateRoomUrl(code) {
   const url = new URL(window.location.href);
-  if (code) url.searchParams.set("room", code.toUpperCase());
+  if (code) url.searchParams.set("room", storedRoomName(code));
   else url.searchParams.delete("room");
   if (url.toString() !== window.location.href) window.history.replaceState({}, "", url.toString());
 }
@@ -366,19 +392,26 @@ async function createRoom() {
   unlockAudio();
   clearEntryError();
   const name = el("nicknameInput").value.trim() || "Judy";
+  const customName = el("customRoomNameInput").value.trim().normalize("NFC");
+  if (customName && !parseRoomName(customName).ok) {
+    showEntryError(S().errors.invalid_room_name);
+    el("customRoomNameInput").focus();
+    return;
+  }
   storeSet(STORAGE_NICK, name);
   el("btnCreateRoom").disabled = true;
   try {
     const resp = await fetch(`${API_BASE}/api/rooms`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, numPlayers: selectedCreateMode }),
+      body: JSON.stringify({ name, numPlayers: selectedCreateMode, ...(customName ? { roomName: customName } : {}) }),
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
       showEntryError(S().errors[data.error] || data.error || S().errors.network);
       return;
     }
+    rememberRoomName(data.code, data.roomName || data.code);
     enterRoom(data.code, data.token);
   } catch {
     showEntryError(S().errors.network);
@@ -390,7 +423,7 @@ async function createRoom() {
 async function joinRoomByCode(rawCode, existingToken = null, asSpectator = false) {
   unlockAudio();
   clearEntryError();
-  const code = (rawCode || "").trim().toUpperCase();
+  const code = canonicalRoomCode(rawCode || "");
   if (!ROOM_CODE_RE.test(code)) {
     showEntryError(S().errors.invalid_room_code);
     return;
@@ -404,7 +437,7 @@ async function joinRoomByCode(rawCode, existingToken = null, asSpectator = false
     let data;
     // The server may need a moment to notice that the previous page closed.
     for (let attempt = 0; attempt < 4; attempt++) {
-      const resp = await fetch(`${API_BASE}/api/rooms/${code}/join`, {
+      const resp = await fetch(roomApiUrl(code, "join"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: name || undefined, token: tokenToTry || undefined, asSpectator: asSpectator || undefined }),
@@ -458,7 +491,7 @@ function disconnectSocket(reason = "leave") {
 }
 
 function enterRoom(code, token) {
-  code = code.toUpperCase();
+  code = canonicalRoomCode(code);
   if (roomCode !== code || playerToken !== token) {
     roomState = null;
     selectedIds.clear();
@@ -503,7 +536,7 @@ function resetToHome(keepUrlCode = null) {
   summaryShownForRound = 0;
   connStatus = "disconnected";
   updateRoomUrl(keepUrlCode);
-  if (keepUrlCode) el("roomCodeInput").value = keepUrlCode;
+  if (keepUrlCode) el("roomCodeInput").value = storedRoomName(keepUrlCode);
   closeModal();
   renderAll();
 }
@@ -535,7 +568,7 @@ async function checkUnavailableRoom() {
   const code = roomCode;
   const token = playerToken;
   try {
-    const resp = await fetch(`${API_BASE}/api/rooms/${code}/session`, {
+    const resp = await fetch(roomApiUrl(code, "session"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token }),
@@ -605,6 +638,7 @@ function connectWs() {
     } else if (msg.type === "voice_peer_left") {
       voice.handlePeerLeft(msg.seat);
     } else if (msg.type === "state") {
+      rememberRoomName(msg.code, roomDisplayName(msg));
       updateRoomUrl(msg.code);
       handleStateUpdate(msg);
     } else if (msg.type === "error") {
@@ -753,6 +787,11 @@ function renderStaticTexts() {
   el("btnLobbyMode4").textContent = S().mode4p;
   el("btnLobbyMode6").textContent = S().mode6p;
   el("btnCreateRoom").textContent = S().btnCreateRoom;
+  el("lblCustomRoomName").textContent = S().lblCustomRoomName;
+  el("customRoomNameInput").placeholder = S().customRoomNamePlaceholder;
+  el("customRoomNameHint").textContent = S().customRoomNameHint;
+  el("roomCodeInput").placeholder = S().joinRoomPlaceholder;
+  el("roomCodeInput").setAttribute("aria-label", S().joinRoomPlaceholder);
   el("lblOrJoin").textContent = S().lblOrJoin;
   el("btnJoinRoom").textContent = S().btnJoinRoom;
   el("btnWatchRoom").textContent = S().btnWatch;
@@ -799,8 +838,8 @@ function renderAll() {
   el("returnRoomCard").classList.toggle("hidden", inRoom || !previousRoom);
   if (previousRoom) {
     el("btnReturnRoom").textContent = lang === "zh"
-      ? "回到房间 " + previousRoom
-      : "Return to room " + previousRoom;
+      ? "回到房间 " + storedRoomName(previousRoom)
+      : "Return to room " + storedRoomName(previousRoom);
   }
   const host = inRoom ? roomState.seats.find((s) => s.isHost) : null;
   const hostOffline = !!host && !host.connected;
@@ -837,7 +876,8 @@ function renderAll() {
   }
 
   if (inRoom) {
-    el("roomChip").innerHTML = `<span class="conn-dot ${connStatus === "connected" ? "" : "reconnecting"}"></span>${roomState.code}`;
+    el("roomChip").innerHTML = `<span class="conn-dot ${connStatus === "connected" ? "" : "reconnecting"}"></span>${escapeRoomName(roomDisplayName())}`;
+    el("roomChip").title = roomDisplayName();
   }
 
   renderVoiceBar();
@@ -873,8 +913,9 @@ function createKickButton(s) {
 }
 
 function renderLobby() {
-  el("lobbyCode").textContent = roomState.code;
-  const url = inviteUrl(roomState.code);
+  el("lobbyCode").textContent = roomDisplayName();
+  el("lobbyCode").classList.toggle("custom-room-name", Array.from(roomDisplayName()).length > 5);
+  const url = inviteUrl(roomDisplayName());
   const qrWrap = el("lobbyQr");
   if (qrWrap.dataset.url !== url) {
     qrWrap.innerHTML = renderQrSvg(url);
@@ -1493,12 +1534,12 @@ function closeModal() {
 function openRoomModal() {
   if (!roomState) return;
   const wrap = document.createElement("div");
-  const url = inviteUrl(roomState.code);
+  const url = inviteUrl(roomDisplayName());
   wrap.innerHTML = `
     <div class="lobby-code-box" style="margin-bottom:12px;">
       <div>
         <div class="field-label">${S().lblRoomCode}</div>
-        <div class="lobby-code-big">${roomState.code}</div>
+        <div class="lobby-code-big ${Array.from(roomDisplayName()).length > 5 ? "custom-room-name" : ""}">${escapeRoomName(roomDisplayName())}</div>
       </div>
       <div class="qr-wrap">${renderQrSvg(url)}</div>
     </div>
@@ -1633,7 +1674,7 @@ function openHandSummaryModal() {
 
 async function copyInviteLink() {
   if (!roomState) return;
-  const url = inviteUrl(roomState.code);
+  const url = inviteUrl(roomDisplayName());
   try {
     await navigator.clipboard.writeText(url);
     showDeclToast(S().copied);
@@ -1646,12 +1687,12 @@ async function copyInviteLink() {
 
 async function shareRoom() {
   if (!roomState) return;
-  const url = inviteUrl(roomState.code);
+  const url = inviteUrl(roomDisplayName());
   if (navigator.share) {
     try {
       await navigator.share({
         title: S().entryTitle,
-        text: lang === "zh" ? `来打升级！房间号：${roomState.code}` : `Join my Sheng Ji room: ${roomState.code}`,
+        text: lang === "zh" ? `来打升级！房间号：${roomDisplayName()}` : `Join my Sheng Ji room: ${roomDisplayName()}`,
         url,
       });
       return;
@@ -1737,6 +1778,9 @@ function init() {
     voice.leave({ notifyServer: true });
   });
   el("btnCreateRoom").addEventListener("click", createRoom);
+  el("customRoomNameInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && !el("btnCreateRoom").disabled) createRoom();
+  });
   el("btnReturnRoom").addEventListener("click", () => {
     const code = lastSavedRoom();
     if (code) {
@@ -1751,7 +1795,7 @@ function init() {
   window.addEventListener("pageshow", resumeConnection);
   window.addEventListener("online", resumeConnection);
   window.addEventListener("popstate", () => {
-    const code = (new URLSearchParams(window.location.search).get("room") || "").trim().toUpperCase();
+    const code = canonicalRoomCode(new URLSearchParams(window.location.search).get("room") || "");
     if (code === roomCode) return;
     if (ROOM_CODE_RE.test(code) && getRoomToken(code)) enterRoom(code, getRoomToken(code));
     else resetToHome(ROOM_CODE_RE.test(code) ? code : null);
@@ -1845,9 +1889,13 @@ function init() {
   const params = new URLSearchParams(window.location.search);
   const urlRoom = params.get("room");
   if (urlRoom) {
-    const clean = urlRoom.trim().toUpperCase();
-    if (ROOM_CODE_RE.test(clean)) updateRoomUrl(clean);
-    el("roomCodeInput").value = clean;
+    const clean = canonicalRoomCode(urlRoom);
+    const display = urlRoom.trim().normalize("NFC");
+    if (ROOM_CODE_RE.test(clean)) {
+      if (!storeGet("shengji_online_room_name_" + clean)) rememberRoomName(clean, display);
+      updateRoomUrl(clean);
+    }
+    el("roomCodeInput").value = ROOM_CODE_RE.test(clean) ? (storeGet("shengji_online_room_name_" + clean) || display) : display;
     const savedToken = getRoomToken(clean);
     if (savedToken) {
       // Auto-rejoin existing seat!

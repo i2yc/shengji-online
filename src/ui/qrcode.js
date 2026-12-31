@@ -1,5 +1,5 @@
-// Pure-JS QR Code SVG generator (Byte mode, EC Level L, Versions 1-6).
-// Zero external dependencies; suitable for room invite URLs up to ~130 bytes.
+// Pure-JS QR Code SVG generator (Byte mode, EC Level L, Versions 1-8).
+// Zero external dependencies; supports encoded invite URLs for custom room names.
 
 const GF_EXP = new Uint8Array(512);
 const GF_LOG = new Uint8Array(256);
@@ -57,6 +57,8 @@ const VERSIONS = [
   [4, 100, 80, 20, 1, [6, 26]],
   [5, 134, 108, 26, 1, [6, 30]],
   [6, 172, 136, 18, 2, [6, 34]],
+  [7, 196, 156, 20, 2, [6, 22, 38]],
+  [8, 242, 194, 24, 2, [6, 24, 42]],
 ];
 
 function encodeData(bytes) {
@@ -144,13 +146,29 @@ function buildMatrix(spec, codewords) {
   // Alignment patterns
   for (const r of alignPos) {
     for (const c of alignPos) {
-      if (isFunc[r][c]) continue;
+      const last = alignPos[alignPos.length - 1];
+      const corner = (r === 6 && c === 6) || (r === 6 && c === last) || (r === last && c === 6);
+      if (corner) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
           setMod(r + dr, c + dc, dark, true);
         }
       }
+    }
+  }
+
+  // Version information (versions 7 and above)
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const versionBits = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = ((versionBits >>> i) & 1) === 1;
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setMod(b, a, bit, true);
+      setMod(a, b, bit, true);
     }
   }
 

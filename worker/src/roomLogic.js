@@ -1174,6 +1174,7 @@ export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
     type: "state",
     serverNow: now,
     code: room.code,
+    roomName: room.roomName || room.code,
     status: room.status,
     mySeat,
     isHost,
