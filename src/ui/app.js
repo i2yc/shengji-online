@@ -14,9 +14,9 @@ import {
 import { STRINGS } from "../i18n/strings.js";
 import {
   unlockAudio,
-  playCardSnap,
-  playPointCelebration,
-  playHandWinFanfare,
+  playCardSound,
+  playPointsSound,
+  playFanfare,
 } from "./sound.js";
 import { renderQrSvg } from "./qrcode.js";
 
@@ -352,21 +352,21 @@ function handleStateUpdate(nextState) {
         ? (lang === "zh" ? "反主" : "overcalled")
         : (lang === "zh" ? "亮主" : "declared");
       showDeclToast(`${evt.name || S().seatDirs[d.seat]} ${verb} ${suitText}`);
-      if (soundEnabled) playCardSnap();
+      playCardSound(soundEnabled, evt.cards ? evt.cards.length : 1);
     } else if (evt.type === "play") {
-      if (soundEnabled) playCardSnap();
+      playCardSound(soundEnabled, evt.cards ? evt.cards.length : 1);
       if (evt.trickComplete && evt.completedTrick && evt.completedTrick.points > 0) {
         const myTeam = roomState.mySeat % 2;
         const winTeam = evt.completedTrick.winnerSeat % 2;
         if (winTeam === myTeam) {
           spawnPointCelebration(evt.completedTrick.points);
-          if (soundEnabled) playPointCelebration();
+          playPointsSound(soundEnabled);
         }
       }
       if (evt.handComplete && evt.outcome) {
         const myTeam = roomState.mySeat % 2;
         if (evt.outcome.winningTeam === myTeam && soundEnabled) {
-          setTimeout(() => playHandWinFanfare(), 450);
+          playFanfare(soundEnabled, 0.45);
         }
       }
     }
