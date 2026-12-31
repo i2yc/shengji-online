@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#0d4a2d" />
   <title>升级联机版 · Sheng Ji Online — Judy Builds Apps</title>
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link rel="stylesheet" href="./styles.css?v=20261231-voice2" />
+  <link rel="stylesheet" href="./styles.css?v=20261231-spec1" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -17,6 +17,7 @@
       <div class="hud-left">
         <span class="brand-badge" id="brandBadge">升级联机</span>
         <button type="button" class="room-chip hidden" id="roomChip" title="房间信息"></button>
+        <button type="button" class="room-chip spectator-chip-hud hidden" id="spectatorChip" title="旁观">👀 0</button>
         <div class="level-pill hidden" id="levelPill">
           <span id="hudLevels">南北 2 · 东西 2</span>
         </div>
@@ -86,6 +87,7 @@
         <div class="join-row">
           <input id="roomCodeInput" class="text-input code-input" type="text" maxlength="6" placeholder="ABCD" autocomplete="off" />
           <button type="button" class="btn btn-secondary" id="btnJoinRoom">加入</button>
+          <button type="button" class="btn btn-secondary" id="btnWatchRoom">👀 旁观</button>
         </div>
 
         <div class="error-inline hidden" id="entryError" style="margin-top: 10px;"></div>
@@ -107,6 +109,7 @@
           </div>
           <div class="qr-wrap" id="lobbyQr" aria-label="房间二维码"></div>
         </div>
+        <div id="spectatorLobbyBox" class="spectator-box hidden"></div>
         <div class="share-actions">
           <button type="button" class="btn btn-secondary" id="btnCopyLink">复制邀请链接</button>
           <button type="button" class="btn btn-secondary" id="btnShareRoom">分享给好友</button>
@@ -128,6 +131,13 @@
           <div class="seg-group" id="segMode">
             <button type="button" class="seg-btn" data-val="4" id="btnLobbyMode4">4人 · 两副牌</button>
             <button type="button" class="seg-btn" data-val="6" id="btnLobbyMode6">6人 · 三副牌</button>
+          </div>
+        </div>
+        <div class="lobby-setting-row">
+          <span class="field-label" id="lblSpectatorsTalk">旁观者语音</span>
+          <div class="seg-group" id="segSpecTalk">
+            <button type="button" class="seg-btn" data-val="true" id="btnSpecTalkOn">旁观者可以说话</button>
+            <button type="button" class="seg-btn" data-val="false" id="btnSpecTalkOff">旁观者不能说话</button>
           </div>
         </div>
         <div class="lobby-setting-row">
@@ -279,6 +289,6 @@
     </div>
   </div>
 
-  <script type="module" src="./src/ui/app.js?v=20261231-voice2"></script>
+  <script type="module" src="./src/ui/app.js?v=20261231-spec1"></script>
 </body>
 </html>

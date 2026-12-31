@@ -244,7 +244,7 @@ export class VoiceManager {
 
   async join({ roomCode, token, mySeat, seats, silentAuto = false }) {
     if (this.joined || this.joining) return true;
-    if (!roomCode || !token || mySeat < 0) return false;
+    if (!roomCode || !token || mySeat == null || mySeat < 0) return false;
 
     // Unlock pooled audio elements + AudioContext synchronously, before any await,
     // while the tap's user activation is still valid (iOS Safari).
@@ -338,7 +338,7 @@ export class VoiceManager {
   toggleMute() {
     if (!this.joined || !this.localStream) return;
     this.muted = !this.muted;
-    for (const track of this.localStream.getAudioTracks()) track.enabled = !this.muted;
+    for (const track of this.localStream.getAudioTracks()) track.enabled = !this.muted && !this.hostSilencedMe;
     if (this.muted && this.localSpeaking && this.mySeat >= 0) {
       this.localSpeaking = false;
       this.onSpeakingChange(this.mySeat, false);
@@ -468,14 +468,21 @@ export class VoiceManager {
     if (!this.joined) return;
 
     if (seatChanged) {
+      // Our own voice id changed (e.g. player <-> spectator): the deterministic
+      // offerer rule changes, so rebuild. Also drop peers whose id is now ours.
       for (const seat of Array.from(this.peers.keys())) this.closePeer(seat);
     }
 
     const activeVoiceSeats = new Set();
     for (const s of this.lastSeats) {
-      if (s.seat === mySeat) continue;
-      if (s.type === "human" && s.connected && s.voiceJoined) activeVoiceSeats.add(s.seat);
+      const id = s.voiceId != null ? s.voiceId : s.seat;
+      if (id === mySeat) continue;
+      const human = s.spectator ? true : s.type === "human";
+      if (human && s.connected && s.voiceJoined) activeVoiceSeats.add(id);
     }
+    this.silencedPeers = new Set(
+      this.lastSeats.filter((s) => s.spectator && s.silenced).map((s) => s.voiceId)
+    );
 
     for (const seat of Array.from(this.peers.keys())) {
       if (!activeVoiceSeats.has(seat)) this.closePeer(seat);
@@ -483,6 +490,28 @@ export class VoiceManager {
 
     for (const peerSeat of activeVoiceSeats) {
       if (!this.peers.has(peerSeat)) this.createPeer(peerSeat, mySeat < peerSeat);
+    }
+    this.applySilencedPeers();
+  }
+
+  /** Host-muted / talk-disabled spectators: drop their incoming audio locally. */
+  applySilencedPeers() {
+    for (const [id, entry] of this.peers.entries()) {
+      const silenced = !!(this.silencedPeers && this.silencedPeers.has(id));
+      entry.silencedByHost = silenced;
+      if (entry.remoteTrack) {
+        try { entry.remoteTrack.enabled = !silenced; } catch {}
+      }
+      if (entry.webGain && silenced) {
+        try { entry.webGain.gain.value = 0; } catch {}
+      }
+    }
+  }
+
+  setHostSilencedMe(silenced) {
+    this.hostSilencedMe = !!silenced;
+    if (this.localStream) {
+      for (const t of this.localStream.getAudioTracks()) t.enabled = !this.muted && !this.hostSilencedMe;
     }
   }
 
@@ -520,7 +549,10 @@ export class VoiceManager {
     entry.audioEl.dataset.peerSeat = String(peerSeat);
 
     if (this.localStream) {
-      for (const track of this.localStream.getTracks()) pc.addTrack(track, this.localStream);
+      for (const track of this.localStream.getTracks()) {
+        if (this.hostSilencedMe) track.enabled = false;
+        pc.addTrack(track, this.localStream);
+      }
     }
     // Make sure we both send and receive audio even if the platform created a recv/send-only transceiver.
     this.ensureSendRecv(pc);
@@ -546,6 +578,9 @@ export class VoiceManager {
           : new MediaStream([ev.track]);
       entry.remoteStream = stream;
       entry.remoteTrack = ev.track;
+      if (this.silencedPeers && this.silencedPeers.has(peerSeat)) {
+        try { ev.track.enabled = false; } catch {}
+      }
       try {
         ev.track.onunmute = () => this.playRemote(entry);
       } catch {}

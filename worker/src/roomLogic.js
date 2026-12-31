@@ -38,6 +38,8 @@ export const DECLARE_MANUAL_PAUSE_MS = 8000;
 export const DECLARE_FINAL_WAIT_MS = 6500;
 export const TRICK_PAUSE_MS = 4500;
 export const BOT_ACTION_DELAY_MS = 550;
+export const MAX_SPECTATORS = 4; // 旁观人数上限
+export const SPECTATOR_VOICE_BASE = 100; // spectator voice peer ids start here (seats are 0..5)
 
 export function createRoomState(code, hostName, hostToken, now = Date.now(), numPlayers = 4) {
   const n = numPlayers === 6 ? 6 : 4;
@@ -76,8 +78,11 @@ export function createRoomState(code, hostName, hostToken, now = Date.now(), num
       allowThrows: true,
       dealSpeed: "medium",
       difficulty: "normal",
+      spectatorsCanTalk: true,
     },
     seats,
+    spectators: [],
+    nextSpectatorVoiceId: SPECTATOR_VOICE_BASE,
     match: null,
     timers: {
       nextDealAt: null,
@@ -126,10 +131,194 @@ export function wasRemoved(room, token) {
   return typeof token === "string" && (room.removedPlayers || []).some((p) => p.token === token);
 }
 
+export function findSpectatorByToken(room, token) {
+  if (!token) return -1;
+  return (room.spectators || []).findIndex((s) => s.token === token);
+}
+
+/** True if the token belongs to a seated human or a spectator. */
+export function isRoomMember(room, token) {
+  return findSeatByToken(room, token) !== -1 || findSpectatorByToken(room, token) !== -1;
+}
+
+function makeSpectator(room, name, token) {
+  const voiceId = room.nextSpectatorVoiceId || SPECTATOR_VOICE_BASE;
+  room.nextSpectatorVoiceId = voiceId + 1;
+  return {
+    id: crypto.randomUUID(),
+    voiceId,
+    name,
+    token,
+    connected: true,
+    disconnectedAt: null,
+    voiceJoined: false,
+    voiceMuted: false,
+    hostMuted: false,
+  };
+}
+
+function spectatorSlotsUsed(room) {
+  return (room.spectators || []).length;
+}
+
+/**
+ * Join (or reconnect) as a spectator. Allowed in the lobby, when all seats are full,
+ * and while a game is in progress.
+ */
+export function joinAsSpectator(room, name, token, now = Date.now()) {
+  if (wasRemoved(room, token)) return { ok: false, error: "removed_by_host" };
+  if (!Array.isArray(room.spectators)) room.spectators = [];
+  room.lastActivityAt = now;
+  const cleanName = sanitizeName(name);
+
+  const si = findSpectatorByToken(room, token);
+  if (si !== -1) {
+    const sp = room.spectators[si];
+    sp.connected = true;
+    sp.disconnectedAt = null;
+    return { ok: true, spectator: true, spectatorId: sp.id, token: sp.token, reconnected: true };
+  }
+  // A seated player reconnecting with the spectator button keeps their seat.
+  const seat = findSeatByToken(room, token);
+  if (seat !== -1) {
+    const r = joinRoom(room, name, token, null, now);
+    return { ...r, spectator: false };
+  }
+
+  // Nickname reclaim for an offline spectator (same room, same nickname).
+  if (cleanName) {
+    const off = room.spectators.find((s) => !s.connected && sameNickname(s.name, cleanName));
+    if (off) {
+      off.connected = true;
+      off.disconnectedAt = null;
+      return { ok: true, spectator: true, spectatorId: off.id, token: off.token, reconnected: true, reclaimed: true };
+    }
+    const seatMatch = room.seats.some((s) => s.type === "human" && sameNickname(s.name, cleanName) && !s.connected);
+    if (seatMatch) {
+      const r = joinRoom(room, name, token, null, now);
+      return { ...r, spectator: false };
+    }
+  }
+
+  if (spectatorSlotsUsed(room) >= MAX_SPECTATORS) return { ok: false, error: "spectators_full" };
+  const sp = makeSpectator(room, cleanName || `旁观${room.spectators.length + 1}`, token);
+  room.spectators.push(sp);
+  emitEvent(room, { type: "spectator_joined", name: sp.name });
+  return { ok: true, spectator: true, spectatorId: sp.id, token, reconnected: false };
+}
+
+/** Lobby: a seated player becomes a spectator (their seat is freed). */
+export function becomeSpectator(room, token, now = Date.now()) {
+  if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  if (!Array.isArray(room.spectators)) room.spectators = [];
+  if (spectatorSlotsUsed(room) >= MAX_SPECTATORS) return { ok: false, error: "spectators_full" };
+  const p = room.seats[seat];
+  const sp = makeSpectator(room, p.name, token);
+  sp.voiceJoined = !!p.voiceJoined;
+  sp.voiceMuted = !!p.voiceMuted;
+  room.spectators.push(sp);
+  room.seats[seat] = { seat, type: "empty", name: "", token: null, connected: false, disconnectedAt: null, botTakeover: false };
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "became_spectator", seat, name: sp.name });
+  return { ok: true, spectator: true, voiceId: sp.voiceId };
+}
+
+/** Lobby: a spectator takes an empty seat. */
+export function spectatorTakeSeat(room, token, targetSeat = null, now = Date.now()) {
+  if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
+  const si = findSpectatorByToken(room, token);
+  if (si === -1) return { ok: false, error: "not_spectator" };
+  let target = -1;
+  if (Number.isInteger(targetSeat)) {
+    if (targetSeat < 0 || targetSeat >= room.seats.length) return { ok: false, error: "invalid_seat" };
+    if (room.seats[targetSeat].type !== "empty") return { ok: false, error: "seat_taken" };
+    target = targetSeat;
+  } else {
+    target = room.seats.findIndex((s) => s.type === "empty");
+  }
+  if (target === -1) return { ok: false, error: "room_full" };
+  const sp = room.spectators[si];
+  room.spectators.splice(si, 1);
+  room.seats[target] = {
+    seat: target,
+    type: "human",
+    name: sp.name,
+    token: sp.token,
+    playerId: crypto.randomUUID(),
+    connected: sp.connected,
+    disconnectedAt: null,
+    botTakeover: false,
+    voiceJoined: !!sp.voiceJoined,
+    voiceMuted: !!sp.voiceMuted,
+  };
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "spectator_seated", seat: target, name: sp.name });
+  return { ok: true, seat: target };
+}
+
+export function kickSpectator(room, token, spectatorId, now = Date.now()) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  const si = (room.spectators || []).findIndex((s) => s.id === spectatorId);
+  if (si === -1) return { ok: false, error: "spectator_not_found" };
+  const sp = room.spectators[si];
+  if (sp.token === room.hostToken) return { ok: false, error: "cannot_kick_self" };
+  room.spectators.splice(si, 1);
+  room.removedPlayers = [...(room.removedPlayers || []), { token: sp.token, name: sp.name, spectator: true, removedAt: now }];
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "spectator_kicked", name: sp.name });
+  return { ok: true, removedToken: sp.token, voiceId: sp.voiceId };
+}
+
+export function setSpectatorHostMute(room, token, spectatorId, muted, now = Date.now()) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  const sp = (room.spectators || []).find((s) => s.id === spectatorId);
+  if (!sp) return { ok: false, error: "spectator_not_found" };
+  sp.hostMuted = !!muted;
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "spectator_muted", name: sp.name, muted: sp.hostMuted });
+  return { ok: true };
+}
+
+/** Whether this member is allowed to be heard (spectators can be muted by host or room setting). */
+export function isVoiceSilenced(room, member) {
+  if (!member || !member.spectator) return false;
+  return !!member.ref.hostMuted || room.settings?.spectatorsCanTalk === false;
+}
+
+export function findVoiceMember(room, voiceId) {
+  if (!Number.isInteger(voiceId)) return null;
+  if (voiceId >= 0 && voiceId < room.seats.length) {
+    const s = room.seats[voiceId];
+    return { spectator: false, ref: s, voiceId, token: s.token, human: s.type === "human" };
+  }
+  const sp = (room.spectators || []).find((s) => s.voiceId === voiceId);
+  if (sp) return { spectator: true, ref: sp, voiceId, token: sp.token, human: true };
+  return null;
+}
+
+export function voiceIdForToken(room, token) {
+  const seat = findSeatByToken(room, token);
+  if (seat !== -1) return seat;
+  const si = findSpectatorByToken(room, token);
+  if (si !== -1) return room.spectators[si].voiceId;
+  return -1;
+}
+
 export function joinRoom(room, name, token, preferredSeat = null, now = Date.now()) {
   if (wasRemoved(room, token)) return { ok: false, error: "removed_by_host" };
   room.lastActivityAt = now;
   const cleanName = sanitizeName(name);
+
+  // Existing spectator reconnecting (e.g. via "回到房间").
+  const existingSpec = findSpectatorByToken(room, token);
+  if (existingSpec !== -1) {
+    const sp = room.spectators[existingSpec];
+    sp.connected = true;
+    sp.disconnectedAt = null;
+    return { ok: true, spectator: true, spectatorId: sp.id, token: sp.token, reconnected: true };
+  }
 
   // Existing player reconnecting. Preserve the reserved nickname and seat.
   const existing = findSeatByToken(room, token);
@@ -307,6 +496,9 @@ export function updateSettings(room, token, patch, now = Date.now()) {
   if (typeof patch.allowThrows === "boolean") {
     room.settings.allowThrows = patch.allowThrows;
     if (room.match) room.match.settings.allowThrows = patch.allowThrows;
+  }
+  if (typeof patch.spectatorsCanTalk === "boolean") {
+    room.settings.spectatorsCanTalk = patch.spectatorsCanTalk;
   }
   if (["slow", "medium", "fast"].includes(patch.dealSpeed)) {
     room.settings.dealSpeed = patch.dealSpeed;
@@ -873,6 +1065,42 @@ export function getNextAlarmAt(room) {
  * Build a cheat-proof view of the room for a specific seat.
  * NEVER leaks other players' hands, dealDeck, or buried kitty during play.
  */
+function spectatorListView(room) {
+  return (room.spectators || []).map((s) => ({
+    id: s.id,
+    voiceId: s.voiceId,
+    name: s.name,
+    connected: !!s.connected,
+    voiceJoined: !!s.voiceJoined,
+    voiceMuted: !!s.voiceMuted,
+    hostMuted: !!s.hostMuted,
+    silenced: !!s.hostMuted || room.settings?.spectatorsCanTalk === false,
+    isHost: s.token != null && s.token === room.hostToken,
+  }));
+}
+
+/**
+ * Spectator view: full public table state, but NEVER any player's hand,
+ * never the buried kitty during play, and no declaration options.
+ */
+export function sanitizeStateForSpectator(room, spectatorIndex, now = Date.now()) {
+  const base = sanitizeStateForSeat(room, -1, now);
+  const sp = room.spectators[spectatorIndex];
+  base.mySeat = -1;
+  base.isSpectator = true;
+  base.spectatorId = sp ? sp.id : null;
+  base.myVoiceId = sp ? sp.voiceId : -1;
+  base.isHost = !!sp && sp.token === room.hostToken;
+  base.hostMutedMe = !!sp && (!!sp.hostMuted || room.settings?.spectatorsCanTalk === false);
+  if (base.match && base.match.hand) {
+    base.match.hand.myHand = [];
+    base.match.hand.availableDeclarations = [];
+    const phase = base.match.phase;
+    if (phase !== "hand_summary" && phase !== "match_over") base.match.hand.kitty = null;
+  }
+  return base;
+}
+
 export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
   const seats = room.seats.map((s) => ({
     seat: s.seat,
@@ -951,6 +1179,10 @@ export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
     isHost,
     settings: room.settings,
     seats,
+    spectators: spectatorListView(room),
+    maxSpectators: MAX_SPECTATORS,
+    isSpectator: false,
+    myVoiceId: mySeat,
     timers: {
       declarePauseRemainingMs:
         room.timers.declarePauseUntil != null
@@ -975,6 +1207,17 @@ export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
 // ---------------------------------------------------------------------------
 
 export function setVoiceState(room, token, { joined, muted } = {}, now = Date.now()) {
+  const si = findSpectatorByToken(room, token);
+  if (si !== -1) {
+    const sp = room.spectators[si];
+    if (typeof joined === "boolean") {
+      sp.voiceJoined = joined;
+      if (!joined) sp.voiceMuted = false;
+    }
+    if (typeof muted === "boolean" && sp.voiceJoined) sp.voiceMuted = muted;
+    room.lastActivityAt = now;
+    return { ok: true, spectator: true, voiceJoined: !!sp.voiceJoined, voiceMuted: !!sp.voiceMuted };
+  }
   const seat = findSeatByToken(room, token);
   if (seat === -1) return { ok: false, error: "not_in_room" };
   const s = room.seats[seat];
@@ -994,30 +1237,33 @@ export function setVoiceState(room, token, { joined, muted } = {}, now = Date.no
 const ALLOWED_VOICE_SIGNALS = new Set(["offer", "answer", "ice"]);
 
 export function routeVoiceSignal(room, senderToken, { toSeat, signalType, payload } = {}) {
-  const fromSeat = findSeatByToken(room, senderToken);
-  if (fromSeat === -1) return { ok: false, error: "not_in_room" };
-  const sender = room.seats[fromSeat];
-  if (!sender || sender.type !== "human" || !sender.connected || !sender.voiceJoined) {
+  const fromId = voiceIdForToken(room, senderToken);
+  if (fromId === -1) return { ok: false, error: "not_in_room" };
+  const sender = findVoiceMember(room, fromId);
+  if (!sender || !sender.human || !sender.ref.connected || !sender.ref.voiceJoined) {
     return { ok: false, error: "voice_not_joined" };
   }
   if (!ALLOWED_VOICE_SIGNALS.has(signalType)) {
     return { ok: false, error: "invalid_signal_type" };
   }
-  if (!Number.isInteger(toSeat) || toSeat < 0 || toSeat >= room.seats.length || toSeat === fromSeat) {
+  if (!Number.isInteger(toSeat) || toSeat === fromId) {
     return { ok: false, error: "invalid_target_seat" };
   }
-  const target = room.seats[toSeat];
-  if (!target || target.type !== "human" || !target.connected || !target.voiceJoined || !target.token) {
+  const target = findVoiceMember(room, toSeat);
+  if (!target || !target.human || !target.ref.connected || !target.ref.voiceJoined || !target.token) {
     return { ok: false, error: "target_not_in_voice" };
   }
+  // Server-enforced spectator silence: a silenced spectator's offers/answers/ICE are not relayed
+  // to set up NEW connections from them... but they must still be able to LISTEN, so we allow
+  // signaling and instead tell every peer to drop the spectator's incoming audio (silenced flag).
   return {
     ok: true,
-    fromSeat,
+    fromSeat: fromId,
     toSeat,
     targetToken: target.token,
     message: {
       type: "voice_signal",
-      fromSeat,
+      fromSeat: fromId,
       signalType,
       payload: payload ?? null,
     },

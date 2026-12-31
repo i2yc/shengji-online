@@ -27,6 +27,14 @@ import {
   findSeatByToken,
   setVoiceState,
   routeVoiceSignal,
+  joinAsSpectator,
+  findSpectatorByToken,
+  isRoomMember,
+  becomeSpectator,
+  spectatorTakeSeat,
+  kickSpectator,
+  setSpectatorHostMute,
+  sanitizeStateForSpectator,
 } from "./roomLogic.js";
 
 const MAX_MSG_BYTES = 16384;
@@ -91,9 +99,14 @@ export class ShengjiRoom extends DurableObject {
       const att = ws.deserializeAttachment();
       if (!att || !att.token) continue;
       const seat = findSeatByToken(this.room, att.token);
-      if (seat === -1) continue;
+      const specIdx = seat === -1 ? findSpectatorByToken(this.room, att.token) : -1;
+      if (seat === -1 && specIdx === -1) continue;
       try {
-        ws.send(JSON.stringify(sanitizeStateForSeat(this.room, seat, now)));
+        ws.send(JSON.stringify(
+          seat === -1
+            ? sanitizeStateForSpectator(this.room, specIdx, now)
+            : sanitizeStateForSeat(this.room, seat, now)
+        ));
       } catch {
         // Ignore broken sockets; webSocketClose will clean up
       }
@@ -213,10 +226,12 @@ export class ShengjiRoom extends DurableObject {
         return Response.json({ ok: false, error: "removed_by_host" }, { status: 403 });
       }
       const token =
-        typeof body.token === "string" && findSeatByToken(this.room, body.token) !== -1
+        typeof body.token === "string" && isRoomMember(this.room, body.token)
           ? body.token
           : crypto.randomUUID();
-      const res = joinRoom(this.room, body.name, token, body.seat ?? null, Date.now());
+      const res = body.asSpectator === true
+        ? joinAsSpectator(this.room, body.name, token, Date.now())
+        : joinRoom(this.room, body.name, token, body.seat ?? null, Date.now());
       if (!res.ok) {
         return Response.json(res, { status: 400 });
       }
@@ -232,7 +247,7 @@ export class ShengjiRoom extends DurableObject {
       if (wasRemoved(this.room, body.token)) {
         return Response.json({ ok: false, error: "removed_by_host" });
       }
-      return Response.json({ ok: findSeatByToken(this.room, body.token) !== -1 });
+      return Response.json({ ok: isRoomMember(this.room, body.token) });
     }
 
     // 3b. Short-lived ICE/TURN credentials (room members only)
@@ -242,7 +257,7 @@ export class ShengjiRoom extends DurableObject {
       }
       const body = await request.json().catch(() => ({}));
       const token = String(body.token || "");
-      if (findSeatByToken(this.room, token) === -1) {
+      if (!isRoomMember(this.room, token)) {
         return Response.json({ ok: false, error: "not_in_room" }, { status: 403 });
       }
       const { iceServers, hasTurn } = await this.mintIceServers();
@@ -258,7 +273,14 @@ export class ShengjiRoom extends DurableObject {
         return new Response("Expected WebSocket", { status: 426 });
       }
       const token = url.searchParams.get("token") || "";
-      const seat = markConnected(this.room, token, Date.now());
+      let seat = markConnected(this.room, token, Date.now());
+      const specIdx = findSpectatorByToken(this.room, token);
+      if (seat === -1 && specIdx !== -1) {
+        const sp = this.room.spectators[specIdx];
+        sp.connected = true;
+        sp.disconnectedAt = null;
+        seat = -2; // spectator
+      }
       if (seat === -1) {
         return new Response("Unauthorized player token", { status: 403 });
       }
@@ -297,10 +319,11 @@ export class ShengjiRoom extends DurableObject {
     }
     const att = ws.deserializeAttachment();
     if (!att || !att.token) return;
-    if (findSeatByToken(this.room, att.token) === -1) {
+    if (!isRoomMember(this.room, att.token)) {
       if (wasRemoved(this.room, att.token)) this.notifyRemoved(ws);
       return;
     }
+    const senderIsSpectator = findSpectatorByToken(this.room, att.token) !== -1;
     if (typeof message !== "string" || message.length > MAX_MSG_BYTES) {
       this.sendJson(ws, { type: "error", error: "message_too_large" });
       return;
@@ -336,6 +359,36 @@ export class ShengjiRoom extends DurableObject {
 
     const now = Date.now();
     let res = { ok: true };
+
+    if (msg.type === "kick_spectator") {
+      const kicked = kickSpectator(this.room, att.token, msg.spectatorId, now);
+      if (!kicked.ok) {
+        this.sendJson(ws, { type: "error", error: kicked.error });
+        return;
+      }
+      this.saveRoom();
+      for (const socket of this.ctx.getWebSockets(kicked.removedToken)) this.notifyRemoved(socket);
+      for (const socket of this.ctx.getWebSockets()) {
+        const sAtt = socket.deserializeAttachment();
+        if (sAtt && sAtt.token && sAtt.token !== kicked.removedToken) {
+          this.sendJson(socket, { type: "voice_peer_left", seat: kicked.voiceId });
+        }
+      }
+      await this.scheduleAlarm();
+      this.broadcastState();
+      return;
+    }
+
+    const spectatorHostAllowed = ["voice_state", "take_seat_from_spectator", "kick_spectator", "mute_spectator", "update_settings", "start_game", "next_hand", "return_lobby", "toggle_bot", "fill_bots", "kick_player"];
+    if (senderIsSpectator && att.token !== this.room.hostToken && !["voice_state", "take_seat_from_spectator"].includes(msg.type)) {
+      this.sendJson(ws, { type: "error", error: "spectator_read_only" });
+      return;
+    }
+    if (senderIsSpectator && att.token === this.room.hostToken && !spectatorHostAllowed.includes(msg.type)) {
+      // Spectators can watch and talk, but never act in the game or manage the room.
+      this.sendJson(ws, { type: "error", error: "spectator_read_only" });
+      return;
+    }
 
     if (msg.type === "kick_player") {
       const kicked = kickPlayer(this.room, att.token, msg.seat, now, {
@@ -408,6 +461,15 @@ export class ShengjiRoom extends DurableObject {
       case "voice_state":
         res = setVoiceState(this.room, att.token, { joined: msg.joined, muted: msg.muted }, now);
         break;
+      case "become_spectator":
+        res = becomeSpectator(this.room, att.token, now);
+        break;
+      case "take_seat_from_spectator":
+        res = spectatorTakeSeat(this.room, att.token, Number.isInteger(msg.seat) ? msg.seat : null, now);
+        break;
+      case "mute_spectator":
+        res = setSpectatorHostMute(this.room, att.token, msg.spectatorId, msg.muted !== false, now);
+        break;
       default:
         res = { ok: false, error: "unknown_action" };
     }
@@ -440,6 +502,17 @@ export class ShengjiRoom extends DurableObject {
         markDisconnected(this.room, seat, Date.now());
         this.saveRoom();
         this.broadcastState();
+      } else {
+        const specIdx = findSpectatorByToken(this.room, att.token);
+        if (specIdx !== -1) {
+          const sp = this.room.spectators[specIdx];
+          sp.connected = false;
+          sp.disconnectedAt = Date.now();
+          sp.voiceJoined = false;
+          sp.voiceMuted = false;
+          this.saveRoom();
+          this.broadcastState();
+        }
       }
     }
   }

@@ -2534,3 +2534,14 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
   user-select: text;
   -webkit-user-select: text;
 }
+
+.spectator-box { margin-top: 8px; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,0.06); }
+.spectator-title { font-size: 12px; color: rgba(255,255,255,0.85); margin-bottom: 4px; }
+.spectator-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.spectator-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 3px 8px; border-radius: 999px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.18); }
+.spectator-chip.offline { opacity: 0.6; }
+.spectator-chip.voice-speaking { box-shadow: 0 0 0 2px #22c55e, 0 0 10px rgba(34,197,94,0.6); border-color: #4ade80; }
+.spectator-actions { display: flex; gap: 6px; margin-top: 6px; align-items: center; }
+.spectator-dock-info { font-size: 12px; line-height: 1.35; flex: 1; }
+.spectator-chip-hud { font-size: 11px; }
+.join-row { flex-wrap: wrap; }

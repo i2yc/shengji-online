@@ -74,6 +74,30 @@ function setVoiceWanted(code, wanted) {
   } catch {}
 }
 
+function isSpectatorView() {
+  return !!(roomState && roomState.isSpectator);
+}
+
+function voiceMembers() {
+  if (!roomState) return [];
+  const players = roomState.seats.map((s) => ({ ...s, voiceId: s.seat, spectator: false }));
+  const specs = (roomState.spectators || []).map((s) => ({ ...s, spectator: true, type: "human" }));
+  return [...players, ...specs];
+}
+
+function myVoiceId() {
+  if (!roomState) return -1;
+  return roomState.isSpectator ? roomState.myVoiceId : roomState.mySeat;
+}
+
+let spectatorViewSeat = 0;
+
+function viewAnchorSeat() {
+  if (!roomState) return 0;
+  if (roomState.isSpectator) return ((spectatorViewSeat % roomState.seats.length) + roomState.seats.length) % roomState.seats.length;
+  return roomState.mySeat;
+}
+
 function applySpeakingIndicator(seat, isSpeaking) {
   if (isSpeaking) speakingSeats.add(seat);
   else speakingSeats.delete(seat);
@@ -81,11 +105,12 @@ function applySpeakingIndicator(seat, isSpeaking) {
   // Update lobby seat card
   const lobbyCard = document.querySelector(`#seatsGrid .seat-card[data-seat="${seat}"]`);
   if (lobbyCard) lobbyCard.classList.toggle("voice-speaking", isSpeaking);
+  document.querySelectorAll(`[data-spec-voice="${seat}"]`).forEach((n) => n.classList.toggle("voice-speaking", isSpeaking));
 
   // Update table visual seat & southInfo
   if (roomState && roomState.seats) {
     const n = roomState.seats.length;
-    const vIdx = (seat - roomState.mySeat + n) % n;
+    const vIdx = seat >= 100 ? -1 : (seat - viewAnchorSeat() + n) % n;
     const seatEl = el(`vseat${vIdx}`);
     if (seatEl) seatEl.classList.toggle("voice-speaking", isSpeaking);
     if (vIdx === 0) {
@@ -362,7 +387,7 @@ async function createRoom() {
   }
 }
 
-async function joinRoomByCode(rawCode, existingToken = null) {
+async function joinRoomByCode(rawCode, existingToken = null, asSpectator = false) {
   unlockAudio();
   clearEntryError();
   const code = (rawCode || "").trim().toUpperCase();
@@ -382,7 +407,7 @@ async function joinRoomByCode(rawCode, existingToken = null) {
       const resp = await fetch(`${API_BASE}/api/rooms/${code}/join`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name || undefined, token: tokenToTry || undefined }),
+        body: JSON.stringify({ name: name || undefined, token: tokenToTry || undefined, asSpectator: asSpectator || undefined }),
       });
       data = await resp.json();
       if (resp.ok && data.ok) {
@@ -634,18 +659,19 @@ function handleStateUpdate(nextState) {
 
   if (voice.joined) {
     // If server lost our voiceJoined flag after a brief WS reconnect, re-announce it
-    const mySeatObj = roomState.seats[roomState.mySeat];
+    const mySeatObj = voiceMembers().find((s) => s.voiceId === myVoiceId());
     if (mySeatObj && !mySeatObj.voiceJoined) {
       sendMsg({ type: "voice_state", joined: true, muted: voice.muted });
     }
-    voice.syncPeers(roomState.seats, roomState.mySeat);
+    voice.setHostSilencedMe(!!roomState.hostMutedMe);
+    voice.syncPeers(voiceMembers(), myVoiceId());
   } else if (!voice.joining && !voice.needsRejoinTap && roomCode && getVoiceWanted(roomCode)) {
     // Attempt automatic voice restore after page reload / reconnect
     voice.join({
       roomCode,
       token: playerToken,
-      mySeat: roomState.mySeat,
-      seats: roomState.seats,
+      mySeat: myVoiceId(),
+      seats: voiceMembers(),
       silentAuto: true,
     });
   }
@@ -729,6 +755,10 @@ function renderStaticTexts() {
   el("btnCreateRoom").textContent = S().btnCreateRoom;
   el("lblOrJoin").textContent = S().lblOrJoin;
   el("btnJoinRoom").textContent = S().btnJoinRoom;
+  el("btnWatchRoom").textContent = S().btnWatch;
+  el("lblSpectatorsTalk").textContent = S().lblSpectatorsTalk;
+  el("btnSpecTalkOn").textContent = S().spectatorsTalkOn;
+  el("btnSpecTalkOff").textContent = S().spectatorsTalkOff;
   el("soloLink").textContent = S().soloLink;
   el("lblRoomCode").textContent = S().lblRoomCode;
   el("btnCopyLink").textContent = S().btnCopyLink;
@@ -798,6 +828,13 @@ function renderAll() {
   el("trumpPill").classList.toggle("hidden", !inGame);
   el("pointsPill").classList.toggle("hidden", !inGame);
   el("btnSettings").classList.toggle("hidden", !inGame);
+
+  const specChip = el("spectatorChip");
+  if (specChip) {
+    const specs = inRoom ? roomState.spectators || [] : [];
+    specChip.classList.toggle("hidden", !inRoom || (specs.length === 0 && !roomState.isSpectator));
+    specChip.textContent = "👀 " + specs.length + (roomState && roomState.isSpectator ? " · " + S().spectatorBadge.replace("👀 ", "") : "");
+  }
 
   if (inRoom) {
     el("roomChip").innerHTML = `<span class="conn-dot ${connStatus === "connected" ? "" : "reconnecting"}"></span>${roomState.code}`;
@@ -884,7 +921,9 @@ function renderLobby() {
     `;
 
     if (s.type === "empty") {
-      card.addEventListener("click", () => sendMsg({ type: "pick_seat", seat: sIdx }));
+      card.addEventListener("click", () =>
+        sendMsg(roomState.isSpectator ? { type: "take_seat_from_spectator", seat: sIdx } : { type: "pick_seat", seat: sIdx })
+      );
     }
 
     if (roomState.isHost && !isMine && s.type === "human") {
@@ -914,6 +953,7 @@ function renderLobby() {
     grid.appendChild(card);
   }
 
+  renderLobbySpectators();
   el("btnFillBots").classList.toggle("hidden", !roomState.isHost);
   el("btnStartGame").classList.toggle("hidden", !roomState.isHost);
   el("waitingHostNote").classList.toggle("hidden", roomState.isHost);
@@ -921,6 +961,10 @@ function renderLobby() {
   // Settings active states
   document.querySelectorAll("#segMode .seg-btn").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.val) === numPlayers);
+    b.disabled = !roomState.isHost;
+  });
+  document.querySelectorAll("#segSpecTalk .seg-btn").forEach((b) => {
+    b.classList.toggle("active", String(roomState.settings.spectatorsCanTalk !== false) === b.dataset.val);
     b.disabled = !roomState.isHost;
   });
   document.querySelectorAll("#segThrows .seg-btn").forEach((b) => {
@@ -937,6 +981,41 @@ function renderLobby() {
   });
 }
 
+function renderLobbySpectators() {
+  const box = el("spectatorLobbyBox");
+  if (!box) return;
+  box.innerHTML = "";
+  box.classList.remove("hidden");
+  renderSpectatorList(box);
+  const row = document.createElement("div");
+  row.className = "spectator-actions";
+  if (roomState.isSpectator) {
+    const label = document.createElement("span");
+    label.className = "mini-pill";
+    label.textContent = S().spectatorYou;
+    row.appendChild(label);
+    const hasEmpty = roomState.seats.some((s) => s.type === "empty");
+    if (hasEmpty) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "mini-pill";
+      b.id = "btnSpectatorTakeSeat";
+      b.textContent = S().btnTakeSeat;
+      b.addEventListener("click", () => sendMsg({ type: "take_seat_from_spectator" }));
+      row.appendChild(b);
+    }
+  } else {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "mini-pill";
+    b.id = "btnBecomeSpectator";
+    b.textContent = "👀 " + S().btnBecomeSpectator;
+    b.addEventListener("click", () => sendMsg({ type: "become_spectator" }));
+    row.appendChild(b);
+  }
+  box.appendChild(row);
+}
+
 function canManageOfflineSeat(s) {
   if (!roomState || !s || s.type !== "human" || s.seat === roomState.mySeat) return false;
   if (roomState.isHost) return true;
@@ -946,7 +1025,7 @@ function canManageOfflineSeat(s) {
 
 function visualToSeat(vIdx) {
   const n = roomState && roomState.seats ? roomState.seats.length : 4;
-  return (roomState.mySeat + vIdx) % n;
+  return (viewAnchorSeat() + vIdx) % n;
 }
 
 function renderGameTable() {
@@ -1146,9 +1225,99 @@ function renderGameTable() {
   }
 
   // Action buttons
+  if (isSpectatorView()) {
+    renderSpectatorDock();
+    return;
+  }
   renderActionButtons(trickPaused);
   // Hand cards
   renderPlayerHand(h);
+}
+
+function renderSpectatorDock() {
+  const wrap = el("actionButtons");
+  wrap.innerHTML = "";
+  const n = roomState.seats.length;
+  const anchor = viewAnchorSeat();
+  const dir = n === 6 ? S().seatDirs6[anchor] : S().seatDirs[anchor];
+  const info = document.createElement("div");
+  info.className = "spectator-dock-info";
+  info.id = "spectatorDockInfo";
+  info.innerHTML = `<strong>${S().spectatorBadge}</strong> · ${S().spectatorViewing(dir)}<br><span class="small-note">${S().spectatorNoHands}</span>`;
+  wrap.appendChild(info);
+  const rot = document.createElement("button");
+  rot.type = "button";
+  rot.className = "act-btn act-primary";
+  rot.id = "btnSpectatorRotate";
+  rot.textContent = S().spectatorRotate;
+  rot.addEventListener("click", () => {
+    spectatorViewSeat = (anchor + 1) % n;
+    renderAll();
+  });
+  wrap.appendChild(rot);
+  if (roomState.status === "lobby") {}
+  el("handRows").innerHTML = "";
+  renderSpectatorList(el("handRows"));
+  if (roomState.hostMutedMe) {
+    const note = document.createElement("div");
+    note.className = "small-note";
+    note.textContent = S().spectatorSilencedNote;
+    el("handRows").appendChild(note);
+  }
+}
+
+function renderSpectatorList(container) {
+  const specs = roomState.spectators || [];
+  const box = document.createElement("div");
+  box.className = "spectator-box";
+  box.id = container.id === "handRows" ? "spectatorListGame" : "spectatorListLobby";
+  const names = specs.map((s) => s.name).join(lang === "zh" ? "，" : ", ");
+  const title = document.createElement("div");
+  title.className = "spectator-title";
+  title.textContent = specs.length ? S().spectatorList(specs.length, "") : S().spectatorNone;
+  box.appendChild(title);
+  const chips = document.createElement("div");
+  chips.className = "spectator-chips";
+  for (const s of specs) {
+    const chip = document.createElement("span");
+    chip.className = "spectator-chip" + (speakingSeats.has(s.voiceId) ? " voice-speaking" : "") + (s.connected ? "" : " offline");
+    chip.dataset.specVoice = String(s.voiceId);
+    chip.dataset.spectatorId = s.id;
+    let txt = "👀 " + s.name;
+    if (s.id === roomState.spectatorId) txt += lang === "zh" ? "(你)" : " (you)";
+    if (!s.connected) txt += " · " + S().offlineTag;
+    chip.textContent = txt;
+    if (s.voiceJoined) {
+      const b = document.createElement("span");
+      b.className = "voice-badge" + (s.voiceMuted || s.silenced ? " muted" : "");
+      b.textContent = s.voiceMuted || s.silenced ? "🔇" : "🎙";
+      chip.appendChild(b);
+    }
+    if (s.silenced) {
+      const m = document.createElement("span");
+      m.className = "offline-badge";
+      m.textContent = S().hostMutedTag;
+      chip.appendChild(m);
+    }
+    if (roomState.isHost && s.id !== roomState.spectatorId) {
+      const mb = document.createElement("button");
+      mb.type = "button";
+      mb.className = "mini-pill spec-mute-btn";
+      mb.textContent = s.hostMuted ? S().btnUnmuteSpectator : S().btnMuteSpectator;
+      mb.addEventListener("click", () => sendMsg({ type: "mute_spectator", spectatorId: s.id, muted: !s.hostMuted }));
+      chip.appendChild(mb);
+      const kb = document.createElement("button");
+      kb.type = "button";
+      kb.className = "mini-pill kick-btn spec-kick-btn";
+      kb.textContent = lang === "zh" ? "踢出" : "Remove";
+      kb.addEventListener("click", () => sendMsg({ type: "kick_spectator", spectatorId: s.id }));
+      chip.appendChild(kb);
+    }
+    chips.appendChild(chip);
+  }
+  box.appendChild(chips);
+  container.appendChild(box);
+  return box;
 }
 
 function renderActionButtons(trickPaused) {
@@ -1337,6 +1506,7 @@ function openRoomModal() {
       <button type="button" class="btn btn-secondary" id="modalCopyBtn">${S().btnCopyLink}</button>
     </div>
     <div id="modalSeatList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;"></div>
+    <div id="modalSpectatorList" style="margin-bottom:14px;"></div>
     <div style="display:flex;gap:8px;">
       ${roomState.isHost && roomState.status === "playing" ? `<button type="button" class="btn btn-secondary" id="modalBackLobby" style="flex:1;">${S().btnBackLobby}</button>` : ""}
       <button type="button" class="btn btn-secondary" id="modalLeaveBtn" style="flex:1;">${S().btnLeave}</button>
@@ -1371,6 +1541,7 @@ function openRoomModal() {
     list.appendChild(row);
   }
 
+  renderSpectatorList(el("modalSpectatorList"));
   el("modalCopyBtn").addEventListener("click", () => copyInviteLink());
   el("modalLeaveBtn").addEventListener("click", leaveRoom);
   const backBtn = el("modalBackLobby");
@@ -1443,7 +1614,7 @@ function openHandSummaryModal() {
     </div>
     <div id="summaryKitty" class="played-cards" style="justify-content:center;margin-bottom:14px;"></div>
     <div style="display:flex;gap:8px;">
-      <button type="button" class="btn btn-primary full-btn" id="btnModalNextHand">${m.phase === "match_over" ? S().btnNewMatch : S().btnNextHand}</button>
+      ${roomState.isSpectator && !roomState.isHost ? "" : `<button type="button" class="btn btn-primary full-btn" id="btnModalNextHand">${m.phase === "match_over" ? S().btnNewMatch : S().btnNextHand}</button>`}
     </div>
   `;
   openModal(m.phase === "match_over" ? S().matchOverTitle : S().handSummaryTitle, wrap);
@@ -1454,7 +1625,7 @@ function openHandSummaryModal() {
       kWrap.appendChild(renderMiniCard(c, m.hand.levelRank, m.hand.trumpSuit));
     }
   }
-  el("btnModalNextHand").addEventListener("click", () => {
+  el("btnModalNextHand")?.addEventListener("click", () => {
     sendMsg({ type: "next_hand" });
     closeModal();
   });
@@ -1505,6 +1676,10 @@ function init() {
       );
     });
   });
+  document.querySelectorAll("#segSpecTalk .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => sendMsg({ type: "update_settings", settings: { spectatorsCanTalk: b.dataset.val === "true" } }));
+  });
+  el("spectatorChip").addEventListener("click", () => openRoomModal());
   document.querySelectorAll("#segMode .seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
       sendMsg({ type: "update_settings", numPlayers: Number(b.dataset.val) === 6 ? 6 : 4 });
@@ -1516,8 +1691,8 @@ function init() {
     const ok = await voice.join({
       roomCode,
       token: playerToken,
-      mySeat: roomState.mySeat,
-      seats: roomState.seats,
+      mySeat: myVoiceId(),
+      seats: voiceMembers(),
       silentAuto: false,
     });
     if (ok) setVoiceWanted(roomCode, true);
@@ -1582,6 +1757,7 @@ function init() {
     else resetToHome(ROOM_CODE_RE.test(code) ? code : null);
   });
   el("btnJoinRoom").addEventListener("click", () => joinRoomByCode(el("roomCodeInput").value));
+  el("btnWatchRoom").addEventListener("click", () => joinRoomByCode(el("roomCodeInput").value, null, true));
   el("roomCodeInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") joinRoomByCode(el("roomCodeInput").value);
   });
