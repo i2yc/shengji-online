@@ -22,10 +22,10 @@ async function waitForLiveDeploy(timeoutMs = 90000) {
   while (Date.now() - start < timeoutMs) {
     const resp = await fetch(`${APP_URL}?_=${Date.now()}`, { cache: "no-store" });
     const text = await resp.text();
-    if (text.includes("20261231-voice2")) return;
+    if (text.includes("20261231-spec1")) return;
     await sleep(3000);
   }
-  throw new Error("Timed out waiting for GitHub Pages to serve 20261231-voice2");
+  throw new Error("Timed out waiting for GitHub Pages to serve 20261231-spec1");
 }
 
 async function makePhone(browser, vp = { width: 390, height: 844 }) {
@@ -84,7 +84,7 @@ async function checkLayout(page, label) {
 }
 
 async function main() {
-  console.log("Waiting for GitHub Pages to serve 20261231-voice2...");
+  console.log("Waiting for GitHub Pages to serve 20261231-spec1...");
   await waitForLiveDeploy();
   console.log("Live client updated!");
 

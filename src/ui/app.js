@@ -150,7 +150,7 @@ function renderVoiceBar() {
     enableBtn.textContent = S().voiceEnableSound;
   }
 
-  const inVoiceCount = roomState.seats.filter((s) => s.type === "human" && s.connected && s.voiceJoined).length;
+  const inVoiceCount = voiceMembers().filter((s) => (s.spectator || s.type === "human") && s.connected && s.voiceJoined).length;
 
   joinBtn.classList.toggle("hidden", voice.joined || voice.needsRejoinTap);
   joinBtn.disabled = voice.joining;
