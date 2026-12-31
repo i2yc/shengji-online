@@ -16,10 +16,10 @@ async function waitForLiveDeploy(timeoutMs = 90000) {
   while (Date.now() - start < timeoutMs) {
     const resp = await fetch(`${APP_URL}?_=${Date.now()}`, { cache: "no-store" });
     const text = await resp.text();
-    if (text.includes("20261231-voice1")) return;
+    if (text.includes("20261231-voice2")) return;
     await sleep(3000);
   }
-  throw new Error("Timed out waiting for GitHub Pages to serve 20261231-voice1");
+  throw new Error("Timed out waiting for GitHub Pages to serve 20261231-voice2");
 }
 
 async function makePhone(browser) {
@@ -58,7 +58,7 @@ async function waitForPeersConnected(page, expectedCount, timeout = 25000) {
 }
 
 async function main() {
-  console.log("Waiting for GitHub Pages to serve 20261231-voice1...");
+  console.log("Waiting for GitHub Pages to serve 20261231-voice2...");
   await waitForLiveDeploy();
   console.log("Live voice client deployed!");
 
