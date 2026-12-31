@@ -1,22 +1,27 @@
 // Card memory and void inference derived directly from hand state
-// (works seamlessly after save/resume).
+// Supports 2-deck (4-player) and 3-deck (6-player) games.
 
 import {
   cardPower,
-  createDoubleDeck,
+  createDeck,
   effectiveSuit,
-  tractorRank,
 } from "../engine/cards.js";
-import { extractPairsAndSingles } from "../engine/patterns.js";
+import { extractGroups, extractPairsAndSingles } from "../engine/patterns.js";
 
-const FULL_DECK = createDoubleDeck();
+const FULL_DECKS = {
+  2: createDeck(2),
+  3: createDeck(3),
+};
 
 export function buildTracker(handState, mySeat) {
   const { levelRank, trumpSuit, playedTricks, currentTrick, hands } = handState;
+  const numPlayers = hands.length;
+  const numDecks = numPlayers === 6 ? 3 : 2;
+  const fullDeck = FULL_DECKS[numDecks] || FULL_DECKS[2];
   const myHand = hands[mySeat] || [];
 
   const playedIds = new Set();
-  const voids = [new Set(), new Set(), new Set(), new Set()];
+  const voids = Array.from({ length: numPlayers }, () => new Set());
 
   function recordTrick(plays) {
     if (!plays || plays.length === 0) return;
@@ -28,7 +33,7 @@ export function buildTracker(handState, mySeat) {
         const hasOffSuit = p.cards.some(
           (c) => effectiveSuit(c, levelRank, trumpSuit) !== ledSuit
         );
-        if (hasOffSuit) {
+        if (hasOffSuit && voids[p.seat]) {
           voids[p.seat].add(ledSuit);
         }
       }
@@ -40,14 +45,14 @@ export function buildTracker(handState, mySeat) {
 
   const myIds = new Set(myHand.map((c) => c.id));
   const unseenBySuit = { TRUMP: [], S: [], H: [], C: [], D: [] };
-  for (const c of FULL_DECK) {
+  for (const c of fullDeck) {
     if (playedIds.has(c.id) || myIds.has(c.id)) continue;
     const es = effectiveSuit(c, levelRank, trumpSuit);
     unseenBySuit[es].push(c);
   }
 
   function isVoid(seat, suit) {
-    return voids[seat].has(suit);
+    return voids[seat] ? voids[seat].has(suit) : false;
   }
 
   function unseenInSuit(suit) {
@@ -63,12 +68,16 @@ export function buildTracker(handState, mySeat) {
     return pairs.some((p) => p.power > power);
   }
 
-  function hasHigherUnseenTractor(suit, length, topPower) {
-    const { pairs } = extractPairsAndSingles(unseenInSuit(suit), levelRank, trumpSuit);
+  function hasHigherUnseenTriple(suit, power) {
+    const { triples } = extractGroups(unseenInSuit(suit), levelRank, trumpSuit);
+    return triples.some((t) => t.power > power);
+  }
+
+  function hasHigherChain(groups, length, topPower) {
     const rankPower = new Map();
-    for (const p of pairs) {
-      if (!rankPower.has(p.tRank) || p.power > rankPower.get(p.tRank)) {
-        rankPower.set(p.tRank, p.power);
+    for (const g of groups) {
+      if (!rankPower.has(g.tRank) || g.power > rankPower.get(g.tRank)) {
+        rankPower.set(g.tRank, g.power);
       }
     }
     for (const [topR, topP] of rankPower.entries()) {
@@ -85,13 +94,22 @@ export function buildTracker(handState, mySeat) {
     return false;
   }
 
-  /**
-   * Check whether a component is guaranteed unbeatable in its suit among all unseen cards.
-   */
+  function hasHigherUnseenTractor(suit, length, topPower) {
+    const { pairs } = extractPairsAndSingles(unseenInSuit(suit), levelRank, trumpSuit);
+    return hasHigherChain(pairs, length, topPower);
+  }
+
+  function hasHigherUnseenTripleTractor(suit, length, topPower) {
+    const { triples } = extractGroups(unseenInSuit(suit), levelRank, trumpSuit);
+    return hasHigherChain(triples, length, topPower);
+  }
+
   function isComponentTopInSuit(comp, suit) {
     if (comp.type === "single") return !hasHigherUnseenSingle(suit, comp.topPower);
     if (comp.type === "pair") return !hasHigherUnseenPair(suit, comp.topPower);
     if (comp.type === "tractor") return !hasHigherUnseenTractor(suit, comp.length, comp.topPower);
+    if (comp.type === "triple") return !hasHigherUnseenTriple(suit, comp.topPower);
+    if (comp.type === "triple_tractor") return !hasHigherUnseenTripleTractor(suit, comp.length, comp.topPower);
     return false;
   }
 
@@ -102,7 +120,9 @@ export function buildTracker(handState, mySeat) {
     unseenInSuit,
     hasHigherUnseenSingle,
     hasHigherUnseenPair,
+    hasHigherUnseenTriple,
     hasHigherUnseenTractor,
+    hasHigherUnseenTripleTractor,
     isComponentTopInSuit,
   };
 }

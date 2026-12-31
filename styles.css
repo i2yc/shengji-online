@@ -2278,3 +2278,133 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
 }
 .seat-player-row .seat-card-name { min-width: 0; flex: 1; }
 .seat-player-row .kick-btn { flex-shrink: 0; padding: 4px 8px; }
+
+
+/* =========================================================================
+   Unified CSS Grid Table Felt (4-player default & 6-player 3v3 mode)
+   ========================================================================= */
+.table-felt {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(112px, 1.25fr) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "v2 v2 v2"
+    "v3 center v1"
+    "v0 v0 v0";
+  align-items: center;
+  justify-items: center;
+  gap: 4px;
+}
+.table-felt .seat-v0 { grid-area: v0; }
+.table-felt .seat-v1 { grid-area: v1; }
+.table-felt .seat-v2 { grid-area: v2; }
+.table-felt .seat-v3 { grid-area: v3; }
+.table-felt .seat-v4 { grid-area: v4; }
+.table-felt .seat-v5 { grid-area: v5; }
+.table-felt .table-center { grid-area: center; width: 100%; }
+
+.table-felt .seat {
+  min-width: 0;
+  max-width: 100%;
+}
+.table-felt .seat-v1,
+.table-felt .seat-v3,
+.table-felt .seat-v5 {
+  align-self: center;
+}
+.table-felt .seat-v0 {
+  margin-top: auto;
+}
+
+/* 6-player mode: 3 top seats (v4 partner, v3 opp, v2 partner),
+   middle row (v5 opp, center, v1 opp), bottom (v0 me) */
+.table-felt.mode-6p {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "v4 v3 v2"
+    "v5 center v1"
+    "v0 v0 v0";
+  gap: 3px 2px;
+  padding: 4px 3px 2px;
+}
+.table-felt.mode-6p .seat {
+  gap: 2px;
+}
+.table-felt.mode-6p .seat-tag {
+  font-size: 10px;
+  padding: 2px 5px;
+  gap: 3px;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.table-felt.mode-6p .seat-tag .seat-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 68px;
+}
+.table-felt.mode-6p .seat.team-ally .seat-tag {
+  border-color: rgba(242, 201, 76, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(242, 201, 76, 0.15);
+}
+.table-felt.mode-6p .seat.team-opp .seat-tag {
+  border-color: rgba(125, 211, 252, 0.42);
+}
+.table-felt.mode-6p .trick-slot {
+  min-height: 36px;
+}
+.table-felt.mode-6p .mini-card {
+  width: 28px;
+  height: 38px;
+  font-size: 10px;
+  padding: 2px;
+}
+.table-felt.mode-6p .mini-card .mc-suit {
+  font-size: 12px;
+}
+.table-felt.mode-6p .played-cards .mini-card + .mini-card {
+  margin-left: -13px;
+}
+.table-felt.mode-6p .seat-declaration .mini-card {
+  width: 24px;
+  height: 32px;
+}
+.table-felt.mode-6p .status-banner {
+  font-size: 11px;
+  padding: 3px 7px;
+}
+.table-felt.mode-6p .deal-declare-btn {
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+/* Compact 6p on short / very-short iPhone screens (375x667, 375x553) */
+.app-shell.short-screen .table-felt.mode-6p .mini-card {
+  width: 25px;
+  height: 34px;
+  font-size: 9.5px;
+}
+.app-shell.short-screen .table-felt.mode-6p .trick-slot {
+  min-height: 30px;
+}
+.app-shell.very-short-screen .table-felt.mode-6p {
+  gap: 1px;
+  padding: 2px 2px 1px;
+}
+.app-shell.very-short-screen .table-felt.mode-6p .seat-tag {
+  font-size: 9px;
+  padding: 1px 4px;
+}
+.app-shell.very-short-screen .table-felt.mode-6p .mini-card {
+  width: 22px;
+  height: 30px;
+  font-size: 9px;
+}
+.app-shell.very-short-screen .table-felt.mode-6p .trick-slot {
+  min-height: 26px;
+}
+.app-shell.very-short-screen .table-felt.mode-6p .played-cards .mini-card + .mini-card {
+  margin-left: -11px;
+}

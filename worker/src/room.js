@@ -123,7 +123,7 @@ export class ShengjiRoom extends DurableObject {
         return Response.json({ ok: false, error: "room_exists" }, { status: 409 });
       }
       const hostToken = crypto.randomUUID();
-      this.room = createRoomState(code, body.name || "房主", hostToken, Date.now());
+      this.room = createRoomState(code, body.name || "房主", hostToken, Date.now(), body.numPlayers === 6 ? 6 : 4);
       this.saveRoom();
       await this.scheduleAlarm();
       return Response.json({ ok: true, code, seat: 0, token: hostToken });
@@ -138,6 +138,7 @@ export class ShengjiRoom extends DurableObject {
         ok: true,
         code: this.room.code,
         status: this.room.status,
+        numPlayers: this.room.seats.length,
         seats: this.room.seats.map((s) => ({
           seat: s.seat,
           type: s.type,

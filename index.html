@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#0d4a2d" />
   <title>升级联机版 · Sheng Ji Online — Judy Builds Apps</title>
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link rel="stylesheet" href="./styles.css?v=20261231-kick2" />
+  <link rel="stylesheet" href="./styles.css?v=20261231-6p1" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -51,6 +51,14 @@
       <div class="online-card">
         <label class="field-label" for="nicknameInput" id="lblNickname">你的昵称</label>
         <input id="nicknameInput" class="text-input" type="text" maxlength="16" placeholder="例如：Judy" autocomplete="nickname" />
+
+        <div class="lobby-setting-row" style="margin-top: 12px;">
+          <span class="field-label" style="margin:0;" id="lblEntryMode">人数模式</span>
+          <div class="seg-group" id="entryModeSeg">
+            <button type="button" class="seg-btn active" data-val="4" id="btnEntryMode4">4人 · 两副牌</button>
+            <button type="button" class="seg-btn" data-val="6" id="btnEntryMode6">6人 · 三副牌</button>
+          </div>
+        </div>
 
         <div style="margin-top: 12px;">
           <button type="button" class="btn btn-primary full-btn" id="btnCreateRoom">创建新房间</button>
@@ -99,6 +107,13 @@
 
       <div class="online-card" id="lobbySettingsCard">
         <div class="lobby-setting-row">
+          <span class="field-label" id="lblLobbyMode">人数模式</span>
+          <div class="seg-group" id="segMode">
+            <button type="button" class="seg-btn" data-val="4" id="btnLobbyMode4">4人 · 两副牌</button>
+            <button type="button" class="seg-btn" data-val="6" id="btnLobbyMode6">6人 · 三副牌</button>
+          </div>
+        </div>
+        <div class="lobby-setting-row">
           <span class="field-label" id="lblThrows">甩牌规则</span>
           <div class="seg-group" id="segThrows">
             <button type="button" class="seg-btn" data-val="true" id="btnThrowsOn">允许甩牌</button>
@@ -138,8 +153,32 @@
       <div class="table-felt" id="tableFelt">
         <div class="celebration-layer" id="celebrationLayer" aria-hidden="true"></div>
 
-        <!-- Visual North (Partner: (mySeat + 2) % 4) -->
-        <div class="seat seat-north" id="vseat2">
+        <!-- Visual Seat 4 (6p Top-Left Partner) -->
+        <div class="seat seat-v4 hidden" id="vseat4">
+          <div class="seat-tag">
+            <span class="seat-name" id="vname4">5号</span>
+            <span class="dealer-chip hidden" id="vdealer4">庄</span>
+            <span class="card-cnt" id="vcnt4">26张</span>
+            <span class="winner-label hidden" id="vwinner4"></span>
+          </div>
+          <div class="seat-declaration hidden" id="vdecl4"></div>
+          <div class="trick-slot" id="vslot4"></div>
+        </div>
+
+        <!-- Visual Seat 3 (4p Left / 6p Top-Center) -->
+        <div class="seat seat-v3" id="vseat3">
+          <div class="seat-tag">
+            <span class="seat-name" id="vname3">西</span>
+            <span class="dealer-chip hidden" id="vdealer3">庄</span>
+            <span class="card-cnt" id="vcnt3">25张</span>
+            <span class="winner-label hidden" id="vwinner3"></span>
+          </div>
+          <div class="seat-declaration hidden" id="vdecl3"></div>
+          <div class="trick-slot" id="vslot3"></div>
+        </div>
+
+        <!-- Visual Seat 2 (4p Top / 6p Top-Right Partner) -->
+        <div class="seat seat-v2" id="vseat2">
           <div class="seat-tag">
             <span class="seat-name" id="vname2">北</span>
             <span class="dealer-chip hidden" id="vdealer2">庄</span>
@@ -150,44 +189,41 @@
           <div class="trick-slot" id="vslot2"></div>
         </div>
 
-        <!-- Middle Row: Visual West, Center, Visual East -->
-        <div class="table-middle">
-          <!-- Visual West ((mySeat + 3) % 4) -->
-          <div class="seat seat-west" id="vseat3">
-            <div class="seat-tag">
-              <span class="seat-name" id="vname3">西</span>
-              <span class="dealer-chip hidden" id="vdealer3">庄</span>
-              <span class="card-cnt" id="vcnt3">25张</span>
-              <span class="winner-label hidden" id="vwinner3"></span>
-            </div>
-            <div class="seat-declaration hidden" id="vdecl3"></div>
-            <div class="trick-slot" id="vslot3"></div>
+        <!-- Visual Seat 5 (6p Left) -->
+        <div class="seat seat-v5 hidden" id="vseat5">
+          <div class="seat-tag">
+            <span class="seat-name" id="vname5">6号</span>
+            <span class="dealer-chip hidden" id="vdealer5">庄</span>
+            <span class="card-cnt" id="vcnt5">26张</span>
+            <span class="winner-label hidden" id="vwinner5"></span>
           </div>
-
-          <!-- Table Center -->
-          <div class="table-center" id="tableCenter">
-            <div class="status-banner" id="statusBanner">准备中…</div>
-            <div class="declaration-toast hidden" id="declarationToast" aria-live="polite"></div>
-            <button type="button" class="btn deal-declare-btn hidden" id="dealDeclareBtn">亮主</button>
-            <div class="declare-bar hidden" id="declareBar"></div>
-            <div class="error-toast hidden" id="errorToast"></div>
-          </div>
-
-          <!-- Visual East ((mySeat + 1) % 4) -->
-          <div class="seat seat-east" id="vseat1">
-            <div class="seat-tag">
-              <span class="seat-name" id="vname1">东</span>
-              <span class="dealer-chip hidden" id="vdealer1">庄</span>
-              <span class="card-cnt" id="vcnt1">25张</span>
-              <span class="winner-label hidden" id="vwinner1"></span>
-            </div>
-            <div class="seat-declaration hidden" id="vdecl1"></div>
-            <div class="trick-slot" id="vslot1"></div>
-          </div>
+          <div class="seat-declaration hidden" id="vdecl5"></div>
+          <div class="trick-slot" id="vslot5"></div>
         </div>
 
-        <!-- Visual South (Me: mySeat) -->
-        <div class="seat seat-south-play" id="vseat0">
+        <!-- Table Center -->
+        <div class="table-center" id="tableCenter">
+          <div class="status-banner" id="statusBanner">准备中…</div>
+          <div class="declaration-toast hidden" id="declarationToast" aria-live="polite"></div>
+          <button type="button" class="btn deal-declare-btn hidden" id="dealDeclareBtn">亮主</button>
+          <div class="declare-bar hidden" id="declareBar"></div>
+          <div class="error-toast hidden" id="errorToast"></div>
+        </div>
+
+        <!-- Visual Seat 1 (Right) -->
+        <div class="seat seat-v1" id="vseat1">
+          <div class="seat-tag">
+            <span class="seat-name" id="vname1">东</span>
+            <span class="dealer-chip hidden" id="vdealer1">庄</span>
+            <span class="card-cnt" id="vcnt1">25张</span>
+            <span class="winner-label hidden" id="vwinner1"></span>
+          </div>
+          <div class="seat-declaration hidden" id="vdecl1"></div>
+          <div class="trick-slot" id="vslot1"></div>
+        </div>
+
+        <!-- Visual Seat 0 (Bottom / Me) -->
+        <div class="seat seat-v0 seat-south-play" id="vseat0">
           <div class="seat-tag">
             <span class="seat-name" id="vsouthTableName">你</span>
             <span class="winner-label hidden" id="vwinner0"></span>
@@ -226,6 +262,6 @@
     </div>
   </div>
 
-  <script type="module" src="./src/ui/app.js?v=20261231-kick2"></script>
+  <script type="module" src="./src/ui/app.js?v=20261231-6p1"></script>
 </body>
 </html>

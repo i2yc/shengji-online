@@ -249,7 +249,7 @@ async function createRoom() {
     const resp = await fetch(`${API_BASE}/api/rooms`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, numPlayers: selectedCreateMode }),
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
@@ -544,7 +544,8 @@ function handleStateUpdate(nextState) {
       const verb = d.overcall
         ? (lang === "zh" ? "反主" : "overcalled")
         : (lang === "zh" ? "亮主" : "declared");
-      showDeclToast(`${evt.name || S().seatDirs[d.seat]} ${verb} ${suitText}`);
+      const dirList = roomState && roomState.seats.length === 6 ? S().seatDirs6 : S().seatDirs;
+      showDeclToast(`${evt.name || dirList[d.seat]} ${verb} ${suitText}`);
       playCardSound(soundEnabled, evt.cards ? evt.cards.length : 1);
     } else if (evt.type === "play") {
       playCardSound(soundEnabled, evt.cards ? evt.cards.length : 1);
@@ -596,6 +597,12 @@ function renderStaticTexts() {
   el("entrySub").textContent = S().entrySub;
   el("lblNickname").textContent = S().lblNickname;
   el("nicknameInput").placeholder = S().nickPlaceholder;
+  el("lblEntryMode").textContent = S().lblMode;
+  el("btnEntryMode4").textContent = S().mode4p;
+  el("btnEntryMode6").textContent = S().mode6p;
+  el("lblLobbyMode").textContent = S().lblMode;
+  el("btnLobbyMode4").textContent = S().mode4p;
+  el("btnLobbyMode6").textContent = S().mode6p;
   el("btnCreateRoom").textContent = S().btnCreateRoom;
   el("lblOrJoin").textContent = S().lblOrJoin;
   el("btnJoinRoom").textContent = S().btnJoinRoom;
@@ -713,19 +720,28 @@ function renderLobby() {
     qrWrap.dataset.url = url;
   }
 
+  const numPlayers = roomState.seats.length;
+  const is6p = numPlayers === 6;
+  el("lblSeats").textContent = is6p ? S().lblSeats6 : S().lblSeats;
+  el("lblSeatHint").textContent = is6p ? S().lblSeatHint6 : S().lblSeatHint;
+
   const grid = el("seatsGrid");
   grid.innerHTML = "";
-  const order = [0, 2, 1, 3]; // Team 0 (South, North) then Team 1 (East, West)
+  // 4p: [0,2,1,3] (SN vs EW); 6p: [0,1,2,3,4,5] -> left col Team A (1,3,5), right col Team B (2,4,6)
+  const order = is6p ? [0, 1, 2, 3, 4, 5] : [0, 2, 1, 3];
   for (const sIdx of order) {
     const s = roomState.seats[sIdx];
+    if (!s) continue;
     const teamClass = sIdx % 2 === 0 ? "team0" : "team1";
     const isMine = sIdx === roomState.mySeat;
     const card = document.createElement("div");
     card.className = `seat-card ${teamClass}${isMine ? " mine" : ""}`;
     card.dataset.seat = String(sIdx);
 
-    const dirLabel = S().seatDirs[sIdx];
-    const teamBadge = sIdx % 2 === 0 ? (lang === "zh" ? "南北队" : "S/N") : (lang === "zh" ? "东西队" : "E/W");
+    const dirLabel = is6p ? S().seatDirs6[sIdx] : S().seatDirs[sIdx];
+    const teamBadge = is6p
+      ? (sIdx % 2 === 0 ? (lang === "zh" ? "A队" : "Team A") : (lang === "zh" ? "B队" : "Team B"))
+      : (sIdx % 2 === 0 ? (lang === "zh" ? "南北队" : "S/N") : (lang === "zh" ? "东西队" : "E/W"));
 
     let statusHtml = "";
     if (s.type === "human") {
@@ -778,6 +794,10 @@ function renderLobby() {
   el("waitingHostNote").classList.toggle("hidden", roomState.isHost);
 
   // Settings active states
+  document.querySelectorAll("#segMode .seg-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.val) === numPlayers);
+    b.disabled = !roomState.isHost;
+  });
   document.querySelectorAll("#segThrows .seg-btn").forEach((b) => {
     b.classList.toggle("active", String(roomState.settings.allowThrows) === b.dataset.val);
     b.disabled = !roomState.isHost;
@@ -800,7 +820,8 @@ function canManageOfflineSeat(s) {
 }
 
 function visualToSeat(vIdx) {
-  return (roomState.mySeat + vIdx) % 4;
+  const n = roomState && roomState.seats ? roomState.seats.length : 4;
+  return (roomState.mySeat + vIdx) % n;
 }
 
 function renderGameTable() {
@@ -808,10 +829,16 @@ function renderGameTable() {
   const h = m.hand;
   if (!h) return;
 
+  const numPlayers = roomState.seats.length;
+  const is6p = numPlayers === 6;
+  const handSize = m.handSize || (is6p ? 26 : 25);
+  const kittySize = m.kittySize || (is6p ? 6 : 8);
+  el("tableFelt").classList.toggle("mode-6p", is6p);
+
   // HUD
   const lvl0 = LEVELS[m.teamLevels[0]];
   const lvl1 = LEVELS[m.teamLevels[1]];
-  el("hudLevels").textContent = S().levelsLabel(lvl0, lvl1);
+  el("hudLevels").textContent = S().levelsLabel(lvl0, lvl1, is6p);
 
   if (h.trumpSuit) {
     const declSeat = h.declaration ? h.declaration.seat : null;
@@ -825,16 +852,24 @@ function renderGameTable() {
   const trickPaused = roomState.timers.trickPauseRemainingMs > 0 && !!h.lastTrick;
   const activePlays = trickPaused ? h.lastTrick.plays : h.currentTrick;
 
-  // Render 4 visual seats (0 = bottom/me, 1 = right, 2 = top/partner, 3 = left)
-  for (let v = 0; v < 4; v++) {
+  // Hide unused visual seats (v4, v5 in 4-player mode)
+  for (let v = 0; v < 6; v++) {
+    const seatEl = el(`vseat${v}`);
+    if (seatEl) seatEl.classList.toggle("hidden", v >= numPlayers);
+  }
+
+  // Render visual seats (4p: 0=bottom, 1=right, 2=top, 3=left; 6p: 0=bottom, 1=right, 2=top-right, 3=top-center, 4=top-left, 5=left)
+  for (let v = 0; v < numPlayers; v++) {
     const sIdx = visualToSeat(v);
     const seatInfo = roomState.seats[sIdx];
-    const dir = S().seatDirs[sIdx];
+    const dir = is6p ? S().seatDirs6[sIdx] : S().seatDirs[sIdx];
     const isTurn = m.phase === "playing" && !trickPaused && h.currentTurn === sIdx;
     const isDealer = h.dealer === sIdx;
 
     const seatEl = el(`vseat${v}`);
     seatEl.classList.toggle("turn-active", isTurn);
+    seatEl.classList.toggle("team-ally", is6p && sIdx % 2 === roomState.mySeat % 2);
+    seatEl.classList.toggle("team-opp", is6p && sIdx % 2 !== roomState.mySeat % 2);
     if (v === 0) {
       el("southInfo").classList.toggle("turn-active", isTurn);
       el("vsouthTableName").textContent = `${dir} · ${seatInfo.name}`;
@@ -915,15 +950,15 @@ function renderGameTable() {
     if (roomState.timers.declarePauseRemainingMs > 0) {
       banner.textContent = S().statusDeclarePause(Math.ceil(roomState.timers.declarePauseRemainingMs / 1000));
     } else {
-      banner.textContent = S().statusDealing(h.myHand.length);
+      banner.textContent = S().statusDealing(h.myHand.length, handSize);
     }
   } else if (m.phase === "declare_wait") {
     banner.textContent = S().statusDeclareFinal(Math.max(1, Math.ceil(roomState.timers.declarePauseRemainingMs / 1000)));
   } else if (m.phase === "bury") {
     banner.textContent =
       h.dealer === roomState.mySeat
-        ? S().statusBuryMe
-        : S().statusBuryOther(roomState.seats[h.dealer]?.name || "");
+        ? S().statusBuryMe(kittySize)
+        : S().statusBuryOther(roomState.seats[h.dealer]?.name || "", kittySize);
   } else if (m.phase === "playing") {
     if (trickPaused) {
       const wName = roomState.seats[h.lastTrick.winnerSeat]?.name || "";
@@ -1009,8 +1044,9 @@ function renderActionButtons(trickPaused) {
     buryBtn.type = "button";
     buryBtn.className = "act-btn act-primary";
     buryBtn.id = "btnBuryConfirm";
-    buryBtn.textContent = S().btnBury(selectedIds.size);
-    buryBtn.disabled = selectedIds.size !== 8;
+    const kSize = (m && m.kittySize) || (roomState.seats.length === 6 ? 6 : 8);
+    buryBtn.textContent = S().btnBury(selectedIds.size, kSize);
+    buryBtn.disabled = selectedIds.size !== kSize;
     buryBtn.addEventListener("click", () => {
       unlockAudio();
       sendMsg({ type: "bury", cardIds: Array.from(selectedIds) });
@@ -1185,7 +1221,8 @@ function openRoomModal() {
     const row = document.createElement("div");
     row.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.07);font-size:13px;";
     const statusText = s.type === "bot" ? S().botTag : s.connected ? S().connected : S().offlineTag;
-    row.innerHTML = `<span>${S().seatDirs[s.seat]} · ${s.name || S().emptySeat} (${statusText})</span>`;
+    const dirStr = roomState.seats.length === 6 ? S().seatDirs6[s.seat] : S().seatDirs[s.seat];
+    row.innerHTML = `<span>${dirStr} · ${s.name || S().emptySeat} (${statusText})</span>`;
     const actions = document.createElement("div");
     actions.className = "room-player-actions";
     row.appendChild(actions);
@@ -1262,9 +1299,9 @@ function openHandSummaryModal() {
   const wrap = document.createElement("div");
   const winnerText =
     o.winningTeam === 0
-      ? (lang === "zh" ? "南北队获胜" : "South/North won")
-      : (lang === "zh" ? "东西队获胜" : "East/West won");
-  const lvlText = S().levelsLabel(LEVELS[o.newLevels[0]], LEVELS[o.newLevels[1]]);
+      ? (roomState.seats.length === 6 ? (lang === "zh" ? "A队获胜" : "Team A won") : (lang === "zh" ? "南北队获胜" : "South/North won"))
+      : (roomState.seats.length === 6 ? (lang === "zh" ? "B队获胜" : "Team B won") : (lang === "zh" ? "东西队获胜" : "East/West won"));
+  const lvlText = S().levelsLabel(LEVELS[o.newLevels[0]], LEVELS[o.newLevels[1]], roomState.seats.length === 6);
 
   wrap.innerHTML = `
     <div style="text-align:center;margin-bottom:12px;">
@@ -1332,6 +1369,19 @@ function init() {
   const savedNick = storeGet(STORAGE_NICK);
   if (savedNick) el("nicknameInput").value = savedNick;
 
+  document.querySelectorAll("#entryModeSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      selectedCreateMode = Number(b.dataset.val) === 6 ? 6 : 4;
+      document.querySelectorAll("#entryModeSeg .seg-btn").forEach((btn) =>
+        btn.classList.toggle("active", Number(btn.dataset.val) === selectedCreateMode)
+      );
+    });
+  });
+  document.querySelectorAll("#segMode .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      sendMsg({ type: "update_settings", numPlayers: Number(b.dataset.val) === 6 ? 6 : 4 });
+    });
+  });
   el("btnCreateRoom").addEventListener("click", createRoom);
   el("btnReturnRoom").addEventListener("click", () => {
     const code = lastSavedRoom();

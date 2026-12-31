@@ -58,10 +58,10 @@ export function parseCards(codes) {
   return codes.map(parseCard);
 }
 
-/** Creates the exact 108-card double deck. */
-export function createDoubleDeck() {
+/** Creates a multi-deck shoe (2 decks = 108 cards, 3 decks = 162 cards). */
+export function createDeck(numDecks = 2) {
   const deck = [];
-  for (const copy of [0, 1]) {
+  for (let copy = 0; copy < numDecks; copy++) {
     for (const suit of REGULAR_SUITS) {
       for (const rank of REGULAR_RANKS) {
         deck.push(makeCard(suit, rank, copy));
@@ -71,6 +71,11 @@ export function createDoubleDeck() {
     deck.push(makeCard("JOKER", "BJ", copy));
   }
   return deck;
+}
+
+/** Creates the exact 108-card double deck. */
+export function createDoubleDeck() {
+  return createDeck(2);
 }
 
 /** Fisher-Yates shuffle (supports optional seeded rng () => [0,1)). */

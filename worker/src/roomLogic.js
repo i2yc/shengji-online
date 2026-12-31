@@ -22,6 +22,8 @@ export const SEAT_BOT_NAMES = [
   "电脑·东",
   "电脑·北",
   "电脑·西",
+  "电脑·东北",
+  "电脑·西南",
 ];
 
 export const DEAL_ROUND_DELAYS = {
@@ -37,9 +39,10 @@ export const DECLARE_FINAL_WAIT_MS = 6500;
 export const TRICK_PAUSE_MS = 4500;
 export const BOT_ACTION_DELAY_MS = 550;
 
-export function createRoomState(code, hostName, hostToken, now = Date.now()) {
+export function createRoomState(code, hostName, hostToken, now = Date.now(), numPlayers = 4) {
+  const n = numPlayers === 6 ? 6 : 4;
   const cleanName = sanitizeName(hostName) || "房主";
-  const seats = [0, 1, 2, 3].map((seat) => ({
+  const seats = Array.from({ length: n }, (_, seat) => ({
     seat,
     type: "empty",
     name: "",
@@ -65,6 +68,7 @@ export function createRoomState(code, hostName, hostToken, now = Date.now()) {
     hostToken,
     status: "lobby", // lobby | playing
     settings: {
+      numPlayers: n,
       allowThrows: true,
       dealSpeed: "medium",
       difficulty: "normal",
@@ -160,7 +164,7 @@ export function joinRoom(room, name, token, preferredSeat = null, now = Date.now
   if (
     Number.isInteger(preferredSeat) &&
     preferredSeat >= 0 &&
-    preferredSeat < 4 &&
+    preferredSeat < room.seats.length &&
     room.seats[preferredSeat].type === "empty"
   ) {
     target = preferredSeat;
@@ -202,7 +206,7 @@ export function markConnected(room, token, now = Date.now()) {
 }
 
 export function markDisconnected(room, seat, now = Date.now()) {
-  if (seat < 0 || seat > 3) return;
+  if (seat < 0 || seat >= room.seats.length) return;
   const s = room.seats[seat];
   if (!s || s.type !== "human") return;
   s.connected = false;
@@ -215,7 +219,7 @@ export function pickSeat(room, token, targetSeat, now = Date.now()) {
   if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
   const fromSeat = findSeatByToken(room, token);
   if (fromSeat === -1) return { ok: false, error: "not_in_room" };
-  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat >= room.seats.length) {
     return { ok: false, error: "invalid_seat" };
   }
   if (fromSeat === targetSeat) return { ok: true, seat: fromSeat };
@@ -241,7 +245,7 @@ export function pickSeat(room, token, targetSeat, now = Date.now()) {
 export function toggleSeatBot(room, token, targetSeat, now = Date.now()) {
   if (token !== room.hostToken) return { ok: false, error: "host_only" };
   if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
-  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat >= room.seats.length) {
     return { ok: false, error: "invalid_seat" };
   }
   const s = room.seats[targetSeat];
@@ -274,7 +278,7 @@ export function toggleSeatBot(room, token, targetSeat, now = Date.now()) {
 export function fillEmptyWithBots(room, token, now = Date.now()) {
   if (token !== room.hostToken) return { ok: false, error: "host_only" };
   if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < room.seats.length; i++) {
     if (room.seats[i].type === "empty") {
       room.seats[i] = {
         seat: i,
@@ -306,6 +310,29 @@ export function updateSettings(room, token, patch, now = Date.now()) {
     room.settings.difficulty = patch.difficulty;
     if (room.match) room.match.settings.difficulty = patch.difficulty;
   }
+  if ((patch.numPlayers === 4 || patch.numPlayers === 6) && patch.numPlayers !== room.seats.length) {
+    if (room.status !== "lobby") return { ok: false, error: "not_in_lobby" };
+    if (patch.numPlayers === 6) {
+      for (let s = room.seats.length; s < 6; s++) {
+        room.seats.push({
+          seat: s,
+          type: "empty",
+          name: "",
+          token: null,
+          connected: false,
+          disconnectedAt: null,
+          botTakeover: false,
+        });
+      }
+      room.settings.numPlayers = 6;
+    } else {
+      const hasExtraHuman = room.seats.slice(4).some((s) => s.type === "human");
+      if (hasExtraHuman) return { ok: false, error: "extra_seats_occupied" };
+      room.seats = room.seats.slice(0, 4);
+      room.settings.numPlayers = 4;
+    }
+    emitEvent(room, { type: "mode_changed", numPlayers: room.settings.numPlayers });
+  }
   room.lastActivityAt = now;
   return { ok: true };
 }
@@ -313,7 +340,7 @@ export function updateSettings(room, token, patch, now = Date.now()) {
 export function setBotTakeover(room, token, targetSeat, enabled, now = Date.now()) {
   const host = room.seats.find((s) => s.type === "human" && s.token === room.hostToken);
   const actor = findSeatByToken(room, token);
-  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat >= room.seats.length) {
     return { ok: false, error: "invalid_seat" };
   }
   const s = room.seats[targetSeat];
@@ -337,7 +364,7 @@ export function setBotTakeover(room, token, targetSeat, enabled, now = Date.now(
 
 export function kickPlayer(room, token, targetSeat, now = Date.now(), expected = {}) {
   if (token !== room.hostToken) return { ok: false, error: "host_only" };
-  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat >= room.seats.length) {
     return { ok: false, error: "invalid_seat" };
   }
   const s = room.seats[targetSeat];
@@ -381,7 +408,7 @@ export function kickPlayer(room, token, targetSeat, now = Date.now(), expected =
 export function startGame(room, token, now = Date.now(), rng = Math.random) {
   if (token !== room.hostToken) return { ok: false, error: "host_only" };
   // Auto-fill any empty seats with bots so 1-3 humans can start immediately
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < room.seats.length; i++) {
     if (room.seats[i].type === "empty") {
       room.seats[i] = {
         seat: i,
@@ -396,6 +423,7 @@ export function startGame(room, token, now = Date.now(), rng = Math.random) {
   }
   room.status = "playing";
   room.match = createMatchState({
+    numPlayers: room.seats.length,
     difficulty: room.settings.difficulty,
     dealSpeed: room.settings.dealSpeed,
     allowThrows: room.settings.allowThrows,
@@ -412,6 +440,7 @@ export function startNextHand(room, token, now = Date.now(), rng = Math.random) 
   if (findSeatByToken(room, token) === -1) return { ok: false, error: "not_in_room" };
   if (room.match.phase === "match_over") {
     room.match = createMatchState({
+      numPlayers: room.seats.length,
       difficulty: room.settings.difficulty,
       dealSpeed: room.settings.dealSpeed,
       allowThrows: room.settings.allowThrows,
@@ -541,7 +570,7 @@ export function handlePassDeclare(room, token, now = Date.now()) {
 function anyConnectedHumanCanDeclare(room, passedSeats = []) {
   const h = room.match?.hand;
   if (!h) return false;
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < room.seats.length; i++) {
     const s = room.seats[i];
     if (s.type === "human" && s.connected && !s.botTakeover && !passedSeats.includes(i)) {
       const opts = getAvailableDeclarations(h.hands[i], h.levelRank, h.declaration, i);
@@ -554,7 +583,7 @@ function anyConnectedHumanCanDeclare(room, passedSeats = []) {
 function finalizeDeclarePhase(room, now, rng = Math.random) {
   const h = room.match.hand;
   // Let bot-controlled seats make a final declaration if they want
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < room.seats.length; i++) {
     if (isBotControlled(room, i)) {
       const choice = chooseDeclaration(room.match, i, room.settings.difficulty, rng);
       if (choice) {
@@ -592,12 +621,13 @@ export function handleBury(room, token, cardIds, now = Date.now()) {
   }
   const h = room.match.hand;
   if (h.dealer !== seat) return { ok: false, error: "not_dealer" };
-  if (!Array.isArray(cardIds) || cardIds.length !== 8) {
+  const kittySize = room.match.kittySize || (room.seats.length === 6 ? 6 : 8);
+  if (!Array.isArray(cardIds) || cardIds.length !== kittySize) {
     return { ok: false, error: "must_bury_8" };
   }
   const hand = h.hands[seat];
   const cards = cardIds.map((id) => hand.find((c) => c.id === id)).filter(Boolean);
-  if (cards.length !== 8) return { ok: false, error: "card_not_in_hand" };
+  if (cards.length !== kittySize) return { ok: false, error: "card_not_in_hand" };
 
   const res = applyKittyBurial(room.match, cards);
   if (!res.ok) return { ok: false, error: res.reason };
@@ -724,11 +754,13 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
     }
     if (t.declarePauseUntil == null && t.nextDealAt != null && now >= t.nextDealAt) {
       const h = room.match.hand;
-      // Deal one 4-card round (one card per seat)
-      for (let k = 0; k < 4 && h.dealIndex < 100; k++) {
+      const nPlayers = room.seats.length;
+      const dealTotal = room.match.dealTotal || (nPlayers === 6 ? 156 : 100);
+      // Deal one full round (one card per seat)
+      for (let k = 0; k < nPlayers && h.dealIndex < dealTotal; k++) {
         const { seat } = dealOneCard(room.match);
         // Bot declaration check during deal
-        if (h.dealIndex < 100 && isBotControlled(room, seat)) {
+        if (h.dealIndex < dealTotal && isBotControlled(room, seat)) {
           const choice = chooseDeclaration(room.match, seat, room.settings.difficulty, rng);
           if (choice) {
             const res = applyDeclaration(room.match, choice);
@@ -746,7 +778,7 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
       changed = true;
 
       if (room.match.phase === "declare_wait") {
-        // Finished dealing all 100 cards
+        // Finished dealing all cards
         t.nextDealAt = null;
         t.declarePassedSeats = [];
         if (anyConnectedHumanCanDeclare(room, [])) {
@@ -758,7 +790,7 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
       } else {
         // Check if any connected human just received a NEW declaration option
         let pausedSeat = null;
-        for (let i = 0; i < 4; i++) {
+        for (let i = 0; i < room.seats.length; i++) {
           const s = room.seats[i];
           if (s.type === "human" && s.connected && !s.botTakeover) {
             const opts = getAvailableDeclarations(h.hands[i], h.levelRank, h.declaration, i);
@@ -857,10 +889,17 @@ export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
     const myHand = h && mySeat >= 0 ? h.hands[mySeat] : [];
     const availDecls =
       h && mySeat >= 0 && (m.phase === "dealing" || m.phase === "declare_wait")
-        ? getAvailableDeclarations(myHand, h.levelRank, h.declaration, mySeat)
+        ? getAvailableDeclarations(myHand, h.levelRank, h.declaration, mySeat, m.numDecks || 2)
         : [];
 
     matchView = {
+      numPlayers: m.numPlayers || room.seats.length,
+      numDecks: m.numDecks || (room.seats.length === 6 ? 3 : 2),
+      handSize: m.handSize || (room.seats.length === 6 ? 26 : 25),
+      dealTotal: m.dealTotal || (room.seats.length === 6 ? 156 : 100),
+      kittySize: m.kittySize || (room.seats.length === 6 ? 6 : 8),
+      bankThreshold: m.bankThreshold || (room.seats.length === 6 ? 120 : 80),
+      levelStep: m.levelStep || (room.seats.length === 6 ? 60 : 40),
       teamLevels: m.teamLevels,
       roundNumber: m.roundNumber,
       dealer: m.dealer,

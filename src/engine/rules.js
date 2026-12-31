@@ -1,10 +1,11 @@
 // Full Sheng Ji (升级) game rules: declaring (亮主/反主), kitty (扣底),
 // trick execution, scoring, level progression, and serializable game state machine.
+// Supports 4-player (2 decks, 108 cards) and 6-player (3 decks, 162 cards, 3v3 alternating seats).
 
 import {
   LEVELS,
   REGULAR_SUITS,
-  createDoubleDeck,
+  createDeck,
   shuffleDeck,
   totalPoints,
 } from "./cards.js";
@@ -16,76 +17,82 @@ import {
   validateLeadSelection,
 } from "./patterns.js";
 
+export function getModeConfig(numPlayers = 4) {
+  if (numPlayers === 6) {
+    return {
+      numPlayers: 6,
+      numDecks: 3,
+      handSize: 26,
+      dealTotal: 156,
+      kittySize: 6,
+      totalPoints: 300,
+      bankThreshold: 120,
+      levelStep: 60,
+    };
+  }
+  return {
+    numPlayers: 4,
+    numDecks: 2,
+    handSize: 25,
+    dealTotal: 100,
+    kittySize: 8,
+    totalPoints: 200,
+    bankThreshold: 80,
+    levelStep: 40,
+  };
+}
+
 /**
  * Declaration strengths:
- *  1 = single level card of a regular suit
- *  2 = pair of level cards of a regular suit
- *  3 = pair of Small Jokers (NT)
- *  4 = pair of Big Jokers (NT)
+ *  2-deck (4p): 1=single, 2=pair, 3=sj_pair (NT), 4=bj_pair (NT)
+ *  3-deck (6p): 1=single, 2=pair, 3=triple, 4=sj_pair (NT), 5=bj_pair (NT), 6=sj_triple (NT), 7=bj_triple (NT)
  */
-export function getAvailableDeclarations(hand, levelRank, currentDecl, seat) {
+export function getAvailableDeclarations(hand, levelRank, currentDecl, seat, numDecks = 2) {
   const options = [];
   const curStrength = currentDecl ? currentDecl.strength : 0;
+  const isThreeDeck = numDecks === 3;
 
-  // Check regular suits
   for (const suit of REGULAR_SUITS) {
     const levelCards = hand.filter((c) => c.suit === suit && c.rank === levelRank);
     if (levelCards.length >= 1 && curStrength < 1) {
-      options.push({
-        seat,
-        suit,
-        strength: 1,
-        cards: [levelCards[0]],
-        kind: "single",
-      });
+      options.push({ seat, suit, strength: 1, cards: [levelCards[0]], kind: "single" });
     }
-    if (levelCards.length === 2) {
-      // Can declare pair initially (curStrength === 0), overcall single (curStrength === 1),
-      // or self-reinforce own single declaration (curStrength === 1)
-      if (curStrength < 2) {
-        options.push({
-          seat,
-          suit,
-          strength: 2,
-          cards: levelCards,
-          kind: "pair",
-        });
-      }
+    if (levelCards.length >= 2 && curStrength < 2) {
+      options.push({ seat, suit, strength: 2, cards: levelCards.slice(0, 2), kind: "pair" });
+    }
+    if (isThreeDeck && levelCards.length >= 3 && curStrength < 3) {
+      options.push({ seat, suit, strength: 3, cards: levelCards.slice(0, 3), kind: "triple" });
     }
   }
 
-  // Check Small Joker pair (NT, strength 3)
   const sjs = hand.filter((c) => c.suit === "JOKER" && c.rank === "SJ");
-  if (sjs.length === 2 && curStrength < 3) {
-    options.push({
-      seat,
-      suit: "NT",
-      strength: 3,
-      cards: sjs,
-      kind: "sj_pair",
-    });
-  }
-
-  // Check Big Joker pair (NT, strength 4)
   const bjs = hand.filter((c) => c.suit === "JOKER" && c.rank === "BJ");
-  if (bjs.length === 2 && curStrength < 4) {
-    options.push({
-      seat,
-      suit: "NT",
-      strength: 4,
-      cards: bjs,
-      kind: "bj_pair",
-    });
+
+  if (!isThreeDeck) {
+    if (sjs.length >= 2 && curStrength < 3) {
+      options.push({ seat, suit: "NT", strength: 3, cards: sjs.slice(0, 2), kind: "sj_pair" });
+    }
+    if (bjs.length >= 2 && curStrength < 4) {
+      options.push({ seat, suit: "NT", strength: 4, cards: bjs.slice(0, 2), kind: "bj_pair" });
+    }
+  } else {
+    if (sjs.length >= 2 && curStrength < 4) {
+      options.push({ seat, suit: "NT", strength: 4, cards: sjs.slice(0, 2), kind: "sj_pair" });
+    }
+    if (bjs.length >= 2 && curStrength < 5) {
+      options.push({ seat, suit: "NT", strength: 5, cards: bjs.slice(0, 2), kind: "bj_pair" });
+    }
+    if (sjs.length >= 3 && curStrength < 6) {
+      options.push({ seat, suit: "NT", strength: 6, cards: sjs.slice(0, 3), kind: "sj_triple" });
+    }
+    if (bjs.length >= 3 && curStrength < 7) {
+      options.push({ seat, suit: "NT", strength: 7, cards: bjs.slice(0, 3), kind: "bj_triple" });
+    }
   }
 
   return options;
 }
 
-/**
- * Fallback when nobody declared during dealing:
- * Flip kitty cards from index 0; the first non-joker card's suit becomes trump.
- * (Since a double deck has only 4 jokers and the kitty has 8 cards, a regular suit is guaranteed.)
- */
 export function resolveNoDeclarationFallback(kitty, roundNumber, currentDealer) {
   let flippedCard = kitty[0];
   let trumpSuit = "S";
@@ -96,28 +103,14 @@ export function resolveNoDeclarationFallback(kitty, roundNumber, currentDealer) 
       break;
     }
   }
-  const dealer = currentDealer != null ? currentDealer : 0; // Round 1 default: South (0)
-  return {
-    trumpSuit,
-    flippedCard,
-    dealer,
-  };
+  const dealer = currentDealer != null ? currentDealer : 0;
+  return { trumpSuit, flippedCard, dealer };
 }
 
 /**
  * Compute end-of-hand scoring, kitty bonus, level changes, next dealer, and match victory.
- *
- * Standard two-deck thresholds:
- *  - defenderPoints === 0          -> Dealer team +3 (大光)
- *  - 1 <= defenderPoints < 40      -> Dealer team +2 (小光)
- *  - 40 <= defenderPoints < 80     -> Dealer team +1
- *  - 80 <= defenderPoints < 120    -> Defenders take bank (+0)
- *  - defenderPoints >= 120         -> Defenders take bank + floor((defenderPoints - 80) / 40)
- *
- * Level A rule:
- *  - Max level index is 12 ("A").
- *  - A team must PLAY level A AS DEALER and retain the bank (defenderPoints < 80) to win the match.
- *  - Upgrades that would exceed index 12 cap at 12 ("A").
+ *  - 2-deck (4p): 200 pts, bankThreshold = 80, levelStep = 40
+ *  - 3-deck (6p): 300 pts, bankThreshold = 120, levelStep = 60
  */
 export function computeHandOutcome({
   teamLevels,
@@ -128,7 +121,10 @@ export function computeHandOutcome({
   lastTrickWinningCards,
   levelRank,
   trumpSuit,
+  numPlayers = 4,
+  numDecks = 2,
 }) {
+  const cfg = getModeConfig(numPlayers === 6 || numDecks === 3 ? 6 : 4);
   const dealerTeam = dealer % 2;
   const defenderTeam = 1 - dealerTeam;
 
@@ -147,30 +143,26 @@ export function computeHandOutcome({
   let nextDealer = dealer;
   let matchWinnerTeam = null;
 
-  if (totalDefenderPoints < 80) {
+  if (totalDefenderPoints < cfg.bankThreshold) {
     dealerRetains = true;
     winningTeam = dealerTeam;
     if (totalDefenderPoints === 0) levelsGained = 3;
-    else if (totalDefenderPoints < 40) levelsGained = 2;
+    else if (totalDefenderPoints < cfg.levelStep) levelsGained = 2;
     else levelsGained = 1;
 
     if (teamLevels[dealerTeam] === 12) {
-      // Dealer team was already on A and held the bank -> Match victory!
       matchWinnerTeam = dealerTeam;
       newLevels[dealerTeam] = 12;
     } else {
       newLevels[dealerTeam] = Math.min(12, teamLevels[dealerTeam] + levelsGained);
     }
-    // Dealer rotates to partner
-    nextDealer = (dealer + 2) % 4;
+    nextDealer = (dealer + 2) % cfg.numPlayers;
   } else {
     dealerRetains = false;
     winningTeam = defenderTeam;
-    levelsGained = Math.floor((totalDefenderPoints - 80) / 40);
-    // Defenders cannot win match by jumping past A; they cap at A and must play A as dealer
+    levelsGained = Math.floor((totalDefenderPoints - cfg.bankThreshold) / cfg.levelStep);
     newLevels[defenderTeam] = Math.min(12, teamLevels[defenderTeam] + levelsGained);
-    // Dealer passes counter-clockwise to next player (an opponent)
-    nextDealer = (dealer + 1) % 4;
+    nextDealer = (dealer + 1) % cfg.numPlayers;
   }
 
   return {
@@ -182,6 +174,7 @@ export function computeHandOutcome({
     kittyMultiplier,
     kittyBonusPoints,
     totalDefenderPoints,
+    bankThreshold: cfg.bankThreshold,
     dealerRetains,
     winningTeam,
     levelsGained,
@@ -192,23 +185,28 @@ export function computeHandOutcome({
   };
 }
 
-/**
- * Create a fresh match state (levels start at index 0 = "2" for both teams).
- */
 export function createMatchState(options = {}) {
+  const cfg = getModeConfig(options.numPlayers === 6 ? 6 : 4);
   return {
     version: 1,
-    teamLevels: [0, 0], // Team 0 (South/North), Team 1 (East/West)
+    numPlayers: cfg.numPlayers,
+    numDecks: cfg.numDecks,
+    handSize: cfg.handSize,
+    dealTotal: cfg.dealTotal,
+    kittySize: cfg.kittySize,
+    bankThreshold: cfg.bankThreshold,
+    levelStep: cfg.levelStep,
+    teamLevels: [0, 0],
     roundNumber: 0,
-    dealer: null, // Determined by first declaration on round 1
+    dealer: null,
     matchWinnerTeam: null,
-    phase: "idle", // idle | dealing | declare_wait | bury | playing | hand_summary | match_over
+    phase: "idle",
     hand: null,
-    history: [], // Brief log of completed hands
+    history: [],
     settings: {
       difficulty: options.difficulty || "normal",
-      perSeatDifficulty: options.perSeatDifficulty || null, // e.g. { 1: "easy", 2: "hard", 3: "normal" }
-      dealSpeed: options.dealSpeed || "slow", // slow | medium | fast
+      perSeatDifficulty: options.perSeatDifficulty || null,
+      dealSpeed: options.dealSpeed || "slow",
       allowThrows: options.allowThrows !== false,
       sound: options.sound !== false,
       preferencesVersion: 3,
@@ -216,37 +214,35 @@ export function createMatchState(options = {}) {
   };
 }
 
-/**
- * Start a new hand: shuffle deck, set up 100 cards to deal + 8 kitty cards.
- */
 export function startNewHand(matchState, rng = Math.random) {
+  const cfg = getModeConfig(matchState.numPlayers || 4);
   const roundNumber = matchState.roundNumber + 1;
   const dealer = matchState.dealer;
   const levelIndex = dealer != null ? matchState.teamLevels[dealer % 2] : matchState.teamLevels[0];
   const levelRank = LEVELS[levelIndex];
-  const deck = shuffleDeck(createDoubleDeck(), rng);
-  const dealOrder = deck.slice(0, 100);
-  const kitty = deck.slice(100, 108);
+  const deck = shuffleDeck(createDeck(cfg.numDecks), rng);
+  const dealOrder = deck.slice(0, cfg.dealTotal);
+  const kitty = deck.slice(cfg.dealTotal, cfg.dealTotal + cfg.kittySize);
 
   const handState = {
     roundNumber,
     levelIndex,
     levelRank,
-    dealer, // null on round 1 until someone declares or fallback triggers
+    dealer,
     trumpSuit: null,
-    declaration: null, // { seat, suit, strength, cards, kind }
-    fallbackFlip: null, // { flippedCard, trumpSuit } if nobody declared
+    declaration: null,
+    fallbackFlip: null,
     dealDeck: dealOrder,
     dealStartSeat: dealer != null ? dealer : 0,
     dealIndex: 0,
-    hands: [[], [], [], []],
+    hands: Array.from({ length: cfg.numPlayers }, () => []),
     kitty,
     originalKitty: [...kitty],
     defenderPoints: 0,
     currentLeader: null,
     currentTurn: null,
-    currentTrick: [], // [{ seat, cards, throwFailed?, originalCards? }]
-    lastTrick: null, // { plays, winnerSeat, points, trumped }
+    currentTrick: [],
+    lastTrick: null,
     trickNumber: 0,
     playedTricks: [],
     outcome: null,
@@ -254,36 +250,38 @@ export function startNewHand(matchState, rng = Math.random) {
 
   return {
     ...matchState,
+    numPlayers: cfg.numPlayers,
+    numDecks: cfg.numDecks,
+    handSize: cfg.handSize,
+    dealTotal: cfg.dealTotal,
+    kittySize: cfg.kittySize,
+    bankThreshold: cfg.bankThreshold,
+    levelStep: cfg.levelStep,
     roundNumber,
     phase: "dealing",
     hand: handState,
   };
 }
 
-/**
- * Deal one card to the next seat in counter-clockwise order starting from dealer (or South on round 1).
- */
 export function dealOneCard(matchState) {
   const h = matchState.hand;
-  if (!h || h.dealIndex >= 100) return matchState;
-  const startSeat = h.dealStartSeat;
-  const seat = (startSeat + h.dealIndex) % 4;
+  const cfg = getModeConfig(matchState.numPlayers || 4);
+  if (!h || h.dealIndex >= cfg.dealTotal) return matchState;
+  const seat = (h.dealStartSeat + h.dealIndex) % cfg.numPlayers;
   const card = h.dealDeck[h.dealIndex];
   h.hands[seat].push(card);
   h.dealIndex += 1;
-  if (h.dealIndex >= 100) {
+  if (h.dealIndex >= cfg.dealTotal) {
     matchState.phase = "declare_wait";
   }
-  return { seat, card, done: h.dealIndex >= 100 };
+  return { seat, card, done: h.dealIndex >= cfg.dealTotal };
 }
 
-/**
- * Apply a declaration (亮主 / 反主) during dealing or declare_wait.
- */
 export function applyDeclaration(matchState, decl) {
   const h = matchState.hand;
   if (!h) return { ok: false, reason: "no_hand" };
-  const avail = getAvailableDeclarations(h.hands[decl.seat], h.levelRank, h.declaration, decl.seat);
+  const numDecks = matchState.numDecks || (h.hands.length === 6 ? 3 : 2);
+  const avail = getAvailableDeclarations(h.hands[decl.seat], h.levelRank, h.declaration, decl.seat, numDecks);
   const match = avail.find((o) => o.suit === decl.suit && o.strength === decl.strength);
   if (!match) return { ok: false, reason: "invalid_declaration" };
 
@@ -292,16 +290,12 @@ export function applyDeclaration(matchState, decl) {
   h.declarationHistory = [...(h.declarationHistory || (previous ? [previous] : [])), match];
   h.declaration = match;
   h.trumpSuit = match.suit;
-  // On round 1, whoever holds the winning declaration becomes dealer
   if (matchState.dealer == null) {
     h.dealer = match.seat;
   }
   return { ok: true, declaration: match };
 }
 
-/**
- * Finalize declaring phase, apply fallback if nobody declared, and give kitty to dealer.
- */
 export function finalizeDeclarationAndGiveKitty(matchState) {
   const h = matchState.hand;
   if (!h) return matchState;
@@ -314,25 +308,22 @@ export function finalizeDeclarationAndGiveKitty(matchState) {
     h.dealer = h.declaration.seat;
   }
 
-  // Give kitty to dealer (dealer now holds 33 cards)
   h.hands[h.dealer].push(...h.kitty);
   h.kitty = [];
   matchState.phase = "bury";
   return matchState;
 }
 
-/**
- * Dealer buries 8 cards into the kitty and begins trick play.
- */
 export function applyKittyBurial(matchState, buriedCards) {
   const h = matchState.hand;
+  const cfg = getModeConfig(matchState.numPlayers || 4);
   if (!h || matchState.phase !== "bury") return { ok: false, reason: "wrong_phase" };
-  if (!buriedCards || buriedCards.length !== 8) {
-    return { ok: false, reason: "must_bury_8" };
+  if (!buriedCards || buriedCards.length !== cfg.kittySize) {
+    return { ok: false, reason: "must_bury_kitty", expected: cfg.kittySize };
   }
   const dealerHand = h.hands[h.dealer];
   const buryIds = new Set(buriedCards.map((c) => c.id));
-  if (buryIds.size !== 8) return { ok: false, reason: "duplicate_cards" };
+  if (buryIds.size !== cfg.kittySize) return { ok: false, reason: "duplicate_cards" };
   for (const id of buryIds) {
     if (!dealerHand.some((c) => c.id === id)) return { ok: false, reason: "card_not_in_hand" };
   }
@@ -346,13 +337,9 @@ export function applyKittyBurial(matchState, buriedCards) {
   return { ok: true };
 }
 
-/**
- * Execute a player's card play in the current trick.
- * Handles lead validation, throw resolution (and forced penalty play), follow validation,
- * trick completion, point tallying, and end-of-hand scoring.
- */
 export function executePlay(matchState, seat, selectedCards) {
   const h = matchState.hand;
+  const cfg = getModeConfig(matchState.numPlayers || 4);
   if (!h || matchState.phase !== "playing") {
     return { ok: false, reasonKey: "err_wrong_phase" };
   }
@@ -365,7 +352,6 @@ export function executePlay(matchState, seat, selectedCards) {
   let throwResult = null;
 
   if (h.currentTrick.length === 0) {
-    // Leading
     const v = validateLeadSelection(selectedCards, playerHand, h.levelRank, h.trumpSuit);
     if (!v.legal) return { ok: false, reasonKey: v.reasonKey, reasonParams: v.reasonParams };
 
@@ -377,13 +363,11 @@ export function executePlay(matchState, seat, selectedCards) {
       finalCards = throwResult.finalCards;
     }
   } else {
-    // Following
     const leadCards = h.currentTrick[0].cards;
     const v = validateFollowSelection(selectedCards, playerHand, leadCards, h.levelRank, h.trumpSuit);
     if (!v.legal) return { ok: false, reasonKey: v.reasonKey, reasonParams: v.reasonParams };
   }
 
-  // Remove finalCards from player's hand
   const playedIds = new Set(finalCards.map((c) => c.id));
   h.hands[seat] = playerHand.filter((c) => !playedIds.has(c.id));
 
@@ -395,8 +379,8 @@ export function executePlay(matchState, seat, selectedCards) {
   };
   h.currentTrick.push(playEntry);
 
-  if (h.currentTrick.length < 4) {
-    h.currentTurn = (seat + 1) % 4;
+  if (h.currentTrick.length < cfg.numPlayers) {
+    h.currentTurn = (seat + 1) % cfg.numPlayers;
     return {
       ok: true,
       playEntry,
@@ -406,7 +390,6 @@ export function executePlay(matchState, seat, selectedCards) {
     };
   }
 
-  // Trick complete!
   const evalRes = evaluateTrickWinner(h.currentTrick, h.levelRank, h.trumpSuit);
   const trickCards = h.currentTrick.flatMap((p) => p.cards);
   const trickPoints = totalPoints(trickCards);
@@ -427,7 +410,6 @@ export function executePlay(matchState, seat, selectedCards) {
   h.playedTricks.push(completedTrick);
   h.currentTrick = [];
 
-  // Check if hand is over (all hands empty)
   const handOver = h.hands.every((hand) => hand.length === 0);
   if (!handOver) {
     h.currentLeader = evalRes.winnerSeat;
@@ -443,7 +425,6 @@ export function executePlay(matchState, seat, selectedCards) {
     };
   }
 
-  // Hand over -> score & advance levels
   const outcome = computeHandOutcome({
     teamLevels: matchState.teamLevels,
     dealer: h.dealer,
@@ -453,6 +434,8 @@ export function executePlay(matchState, seat, selectedCards) {
     lastTrickWinningCards: completedTrick.winningCards,
     levelRank: h.levelRank,
     trumpSuit: h.trumpSuit,
+    numPlayers: cfg.numPlayers,
+    numDecks: cfg.numDecks,
   });
 
   h.outcome = outcome;

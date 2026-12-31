@@ -78,7 +78,7 @@ export default {
         const resp = await stub.fetch("https://room.internal/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, name: body.name || "" }),
+          body: JSON.stringify({ code, name: body.name || "", numPlayers: body.numPlayers === 6 ? 6 : 4 }),
         });
         if (resp.status !== 409) {
           return withCors(resp, origin);

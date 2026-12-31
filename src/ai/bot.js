@@ -11,6 +11,7 @@ import {
 } from "../engine/cards.js";
 import {
   buildLegalFollow,
+  canCoverFullStructure,
   canCoverStructure,
   decomposeSuitCards,
   evaluateTrickWinner,
@@ -51,18 +52,20 @@ export function chooseDeclaration(matchState, seat, difficulty = "normal", rng =
   const h = matchState.hand;
   if (!h) return null;
   const hand = h.hands[seat];
-  const options = getAvailableDeclarations(hand, h.levelRank, h.declaration, seat);
+  const numDecks = matchState.numDecks || (h.hands.length === 6 ? 3 : 2);
+  const dealTotal = matchState.dealTotal || (numDecks === 3 ? 156 : 100);
+  const options = getAvailableDeclarations(hand, h.levelRank, h.declaration, seat, numDecks);
   if (options.length === 0) return null;
 
-  const isPostDeal = h.dealIndex >= 100;
-  const partnerSeat = (seat + 2) % 4;
-  const partnerDeclared = h.declaration && h.declaration.seat === partnerSeat;
+  const isPostDeal = h.dealIndex >= dealTotal;
+  const partnerDeclared =
+    h.declaration && h.declaration.seat !== seat && h.declaration.seat % 2 === seat % 2;
 
-  // Easy: only declares a pair, or single late with decent length
+  // Easy: only declares a triple/pair, or single late with decent length
   if (difficulty === "easy") {
-    const pairOpts = options.filter((o) => o.strength === 2);
-    if (pairOpts.length > 0 && !partnerDeclared && (isPostDeal || rng() < 0.35)) {
-      return pairOpts[0];
+    const strongOpts = options.filter((o) => o.suit !== "NT" && o.strength >= 2);
+    if (strongOpts.length > 0 && !partnerDeclared && (isPostDeal || rng() < 0.35)) {
+      return strongOpts[strongOpts.length - 1];
     }
     if (isPostDeal && !h.declaration) {
       const singleOpts = options.filter((o) => o.strength === 1);
@@ -75,23 +78,21 @@ export function chooseDeclaration(matchState, seat, difficulty = "normal", rng =
   let bestOpt = null;
   let bestScore = -Infinity;
   for (const opt of options) {
-    // Don't overcall partner unless self-reinforcing or massive NT
-    if (partnerDeclared && opt.strength < 3) continue;
-    // Don't overcall our own pair with anything weaker
-    if (h.declaration && h.declaration.seat === seat && opt.strength === 2 && h.declaration.suit === opt.suit) {
-      // Self-reinforcing single -> pair is great!
+    // Don't overcall partner unless NT
+    if (partnerDeclared && opt.suit !== "NT") continue;
+    // Self-reinforcing same suit (single -> pair or pair -> triple) is great!
+    if (h.declaration && h.declaration.seat === seat && opt.suit === h.declaration.suit && opt.strength > h.declaration.strength) {
       return opt;
     }
 
     const score = scoreSuitForDeclare(hand, opt.suit, h.levelRank);
     if (opt.suit === "NT") {
-      // Only declare NT with strong hand (especially in Hard)
       const threshold = difficulty === "hard" ? 18 : 16;
       if (score >= threshold && score > bestScore) {
         bestScore = score;
         bestOpt = opt;
       }
-    } else if (opt.strength === 2) {
+    } else if (opt.strength >= 2) {
       const threshold = isPostDeal ? 9 : difficulty === "hard" ? 13 : 11;
       if (score >= threshold && score > bestScore) {
         bestScore = score;
@@ -122,6 +123,7 @@ export function chooseKittyBurial(matchState, seat, difficulty = "normal") {
   const h = matchState.hand;
   const hand = [...h.hands[seat]];
   const { levelRank, trumpSuit } = h;
+  const kittySize = matchState.kittySize || (h.hands.length === 6 ? 6 : 8);
 
   if (difficulty === "easy") {
     // Simply bury the 8 lowest non-trump cards (or lowest cards overall)
@@ -131,7 +133,7 @@ export function chooseKittyBurial(matchState, seat, difficulty = "normal") {
       if (aT !== bT) return aT - bT;
       return cardPower(a, levelRank, trumpSuit) - cardPower(b, levelRank, trumpSuit);
     });
-    return sorted.slice(0, 8);
+    return sorted.slice(0, kittySize);
   }
 
   // Normal & Hard: try to void short side suits, protect Aces/pairs/tractors/trumps, avoid burying points
@@ -159,7 +161,7 @@ export function chooseKittyBurial(matchState, seat, difficulty = "normal") {
 
   if (difficulty === "hard" || difficulty === "normal") {
     for (const vc of voidCandidates) {
-      if (buried.length + vc.cards.length <= 8 && vc.cards.filter((c) => c.rank === "A").length === 0) {
+      if (buried.length + vc.cards.length <= kittySize && vc.cards.filter((c) => c.rank === "A").length === 0) {
         // Voiding a short suit with <= 15 pts is usually strong
         if (totalPoints(vc.cards) <= (difficulty === "hard" ? 20 : 10)) {
           for (const c of vc.cards) {
@@ -205,10 +207,10 @@ export function chooseKittyBurial(matchState, seat, difficulty = "normal") {
     return scoreCard(a) - scoreCard(b);
   });
 
-  while (buried.length < 8 && remaining.length > 0) {
+  while (buried.length < kittySize && remaining.length > 0) {
     buried.push(remaining.shift());
   }
-  return buried.slice(0, 8);
+  return buried.slice(0, kittySize);
 }
 
 // ---------------------------------------------------------------------------
@@ -220,8 +222,14 @@ function chooseLead(matchState, seat, difficulty, rng) {
   const hand = h.hands[seat];
   const { levelRank, trumpSuit, dealer } = h;
   const myTeam = seat % 2;
-  const partnerSeat = (seat + 2) % 4;
-  const oppSeats = [(seat + 1) % 4, (seat + 3) % 4];
+  const numPlayers = h.hands.length;
+  const partnerSeats = [];
+  const oppSeats = [];
+  for (let s = 0; s < numPlayers; s++) {
+    if (s === seat) continue;
+    if (s % 2 === seat % 2) partnerSeats.push(s);
+    else oppSeats.push(s);
+  }
   const amDealerTeam = myTeam === dealer % 2;
 
   // Group hand by effective suit
@@ -277,7 +285,7 @@ function chooseLead(matchState, seat, difficulty, rng) {
       if (difficulty === "hard" && tracker) {
         const isTop = tracker.isComponentTopInSuit(comp, s);
         const oppVoid = !isT && oppSeats.some((o) => tracker.isVoid(o, s));
-        const partnerVoid = !isT && tracker.isVoid(partnerSeat, s);
+        const partnerVoid = !isT && partnerSeats.some((ps) => tracker.isVoid(ps, s));
         const unseenTrumps = tracker.unseenInSuit("TRUMP").length;
 
         if (comp.type === "tractor") {
@@ -316,7 +324,9 @@ function chooseLead(matchState, seat, difficulty, rng) {
       } else {
         // Normal difficulty heuristic
         const highPower = isT ? comp.topPower >= 70 : comp.topPower >= 10;
-        if (comp.type === "tractor") score += highPower ? 85 : 55;
+        if (comp.type === "triple_tractor") score += highPower ? 105 : 70;
+        else if (comp.type === "triple") score += highPower ? 92 : 58;
+        else if (comp.type === "tractor") score += highPower ? 85 : 55;
         else if (comp.type === "pair") score += highPower ? 75 : 35;
         else score += highPower ? 65 : 20;
 
@@ -601,8 +611,9 @@ function chooseFollow(matchState, seat, difficulty, rng) {
     if (winComps.length === 1 && tracker.isComponentTopInSuit(winComps[0], winSuit)) {
       // Check if remaining opponent behind could trump
       const remainingSeats = [];
-      for (let k = currentTrick.length + 1; k < 4; k++) {
-        remainingSeats.push((currentTrick[0].seat + k) % 4);
+      const numPlayers = h.hands.length;
+      for (let k = currentTrick.length + 1; k < numPlayers; k++) {
+        remainingSeats.push((currentTrick[0].seat + k) % numPlayers);
       }
       const oppBehindVoid =
         winSuit !== "TRUMP" &&
