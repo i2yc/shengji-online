@@ -85,6 +85,17 @@ export const STRINGS = {
     roomModalTitle: "房间信息与管理",
     settingsModalTitle: "游戏设置",
     rulesModalTitle: "升级规则简明说明",
+    voiceJoin: "🎙 加入语音",
+    voiceJoining: "连接语音…",
+    voiceRejoin: "🎙 点击恢复语音",
+    voiceMicOn: "🎙 开麦中",
+    voiceMicMuted: "🔇 已静音",
+    voiceSpkOn: "🔊 声音开",
+    voiceSpkOff: "🔈 已关声",
+    voiceLeave: "退出",
+    voiceInCall: (n) => `${n}人在语音`,
+    wechatHint: "检测到微信内置浏览器，语音请点右上角「在Safari中打开」",
+    voiceTipSafari: "提示：iPhone 请在 Safari 中打开以使用语音",
     footer: "© 2026 Judy Builds Apps · 升级联机版 · 免费无广告",
     errors: {
       room_not_found: "找不到这个房间号",
@@ -108,6 +119,9 @@ export const STRINGS = {
       cannot_kick_self: "房主不能踢出自己",
       seat_changed: "玩家座位或游戏状态已变化，请重试",
       nickname_online: "该昵称已有玩家在线。请回原设备操作，或换一个昵称加入。",
+      voice_permission_denied: "麦克风权限被拒绝，请在 Safari 设置中允许麦克风权限",
+      voice_unsupported: "当前浏览器不支持语音通话，请用 Safari 打开",
+      voice_failed: "无法开启语音，请检查麦克风权限后重试",
     },
     rulesHtml: `
       <p><strong>4人两副牌（默认）：</strong>108张牌，南北一家 vs 东西一家；每人25张、底牌8张，共200分。闲家满80分上台（每多40分升1级）；不满80分庄家升级（0分+3，&lt;40分+2，&lt;80分+1）。</p>

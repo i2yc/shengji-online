@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#0d4a2d" />
   <title>升级联机版 · Sheng Ji Online — Judy Builds Apps</title>
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link rel="stylesheet" href="./styles.css?v=20261231-6p2" />
+  <link rel="stylesheet" href="./styles.css?v=20261231-voice1" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -36,6 +36,21 @@
         <button type="button" class="hud-btn hidden" id="btnSettings" title="设置">⚙</button>
       </div>
     </header>
+
+    <!-- Persistent In-Room Voice Chat Bar (Lobby & Table) -->
+    <div class="voice-bar hidden" id="voiceBar" role="region" aria-label="语音聊天">
+      <div class="voice-bar-inner">
+        <button type="button" class="voice-btn voice-join-btn" id="btnVoiceJoin">🎙 加入语音</button>
+        <button type="button" class="voice-btn voice-rejoin-btn hidden" id="btnVoiceRejoin">🎙 点击恢复语音</button>
+        <div class="voice-controls hidden" id="voiceControls">
+          <button type="button" class="voice-btn voice-mute-btn" id="btnVoiceMute">🎙 开麦</button>
+          <button type="button" class="voice-btn voice-spk-btn" id="btnVoiceSpeaker">🔊 声音开</button>
+          <button type="button" class="voice-btn voice-leave-btn" id="btnVoiceLeave">退出语音</button>
+        </div>
+        <span class="voice-peer-count hidden" id="voicePeerCount"></span>
+      </div>
+      <div class="wechat-voice-hint hidden" id="wechatVoiceHint">检测到微信内置浏览器，语音功能请点右上角「在Safari中打开」</div>
+    </div>
 
     <!-- Entry Screen (Create / Join Room) -->
     <section class="online-panel" id="entryView">
@@ -262,6 +277,6 @@
     </div>
   </div>
 
-  <script type="module" src="./src/ui/app.js?v=20261231-6p2"></script>
+  <script type="module" src="./src/ui/app.js?v=20261231-voice1"></script>
 </body>
 </html>

@@ -50,6 +50,8 @@ export function createRoomState(code, hostName, hostToken, now = Date.now(), num
     connected: false,
     disconnectedAt: null,
     botTakeover: false,
+    voiceJoined: false,
+    voiceMuted: false,
   }));
   seats[0] = {
     seat: 0,
@@ -59,6 +61,8 @@ export function createRoomState(code, hostName, hostToken, now = Date.now(), num
     connected: false,
     disconnectedAt: null,
     botTakeover: false,
+    voiceJoined: false,
+    voiceMuted: false,
   };
 
   return {
@@ -211,6 +215,8 @@ export function markDisconnected(room, seat, now = Date.now()) {
   if (!s || s.type !== "human") return;
   s.connected = false;
   s.disconnectedAt = now;
+  s.voiceJoined = false;
+  s.voiceMuted = false;
   room.lastActivityAt = now;
   emitEvent(room, { type: "player_disconnected", seat, name: s.name });
 }
@@ -875,6 +881,8 @@ export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
     connected: s.connected,
     disconnectedAt: s.disconnectedAt,
     botTakeover: s.botTakeover,
+    voiceJoined: !!s.voiceJoined,
+    voiceMuted: !!s.voiceMuted,
     ...(s.playerId ? { playerId: s.playerId } : {}),
     isHost: s.token != null && s.token === room.hostToken,
   }));
@@ -958,5 +966,60 @@ export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
     },
     lastEvent: room.lastEvent,
     match: matchView,
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// Voice chat state & WebRTC signaling relay validation
+// ---------------------------------------------------------------------------
+
+export function setVoiceState(room, token, { joined, muted } = {}, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  const s = room.seats[seat];
+  if (!s || s.type !== "human") return { ok: false, error: "not_human" };
+
+  if (typeof joined === "boolean") {
+    s.voiceJoined = joined;
+    if (!joined) s.voiceMuted = false;
+  }
+  if (typeof muted === "boolean" && s.voiceJoined) {
+    s.voiceMuted = muted;
+  }
+  room.lastActivityAt = now;
+  return { ok: true, seat, voiceJoined: !!s.voiceJoined, voiceMuted: !!s.voiceMuted };
+}
+
+const ALLOWED_VOICE_SIGNALS = new Set(["offer", "answer", "ice"]);
+
+export function routeVoiceSignal(room, senderToken, { toSeat, signalType, payload } = {}) {
+  const fromSeat = findSeatByToken(room, senderToken);
+  if (fromSeat === -1) return { ok: false, error: "not_in_room" };
+  const sender = room.seats[fromSeat];
+  if (!sender || sender.type !== "human" || !sender.connected || !sender.voiceJoined) {
+    return { ok: false, error: "voice_not_joined" };
+  }
+  if (!ALLOWED_VOICE_SIGNALS.has(signalType)) {
+    return { ok: false, error: "invalid_signal_type" };
+  }
+  if (!Number.isInteger(toSeat) || toSeat < 0 || toSeat >= room.seats.length || toSeat === fromSeat) {
+    return { ok: false, error: "invalid_target_seat" };
+  }
+  const target = room.seats[toSeat];
+  if (!target || target.type !== "human" || !target.connected || !target.voiceJoined || !target.token) {
+    return { ok: false, error: "target_not_in_voice" };
+  }
+  return {
+    ok: true,
+    fromSeat,
+    toSeat,
+    targetToken: target.token,
+    message: {
+      type: "voice_signal",
+      fromSeat,
+      signalType,
+      payload: payload ?? null,
+    },
   };
 }

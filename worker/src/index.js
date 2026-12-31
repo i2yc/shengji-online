@@ -91,7 +91,7 @@ export default {
     }
 
     // /api/rooms/:code/(info|join|ws)
-    const match = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]{4,6})\/(info|join|session|ws)$/);
+    const match = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]{4,6})\/(info|join|session|voice-ice|ws)$/);
     if (match) {
       const code = match[1].toUpperCase();
       const action = match[2];

@@ -19,6 +19,7 @@ import {
   playFanfare,
 } from "./sound.js";
 import { renderQrSvg } from "./qrcode.js";
+import { VoiceManager, isWeChatBrowser } from "./voice.js";
 
 const API_BASE = window.__SHENGJI_API_BASE__ || "https://shengji-online-api.judybuildsapps.workers.dev";
 const WS_BASE = API_BASE.replace(/^http/, "ws");
@@ -57,6 +58,97 @@ function storeSet(key, value) {
 }
 
 let selectedCreateMode = 4;
+const speakingSeats = new Set();
+
+function voicePrefKey(code) {
+  return `shengji_voice_wanted_${String(code || "").toUpperCase()}`;
+}
+function getVoiceWanted(code) {
+  try { return sessionStorage.getItem(voicePrefKey(code)) === "1"; } catch { return false; }
+}
+function setVoiceWanted(code, wanted) {
+  if (!code) return;
+  try {
+    if (wanted) sessionStorage.setItem(voicePrefKey(code), "1");
+    else sessionStorage.removeItem(voicePrefKey(code));
+  } catch {}
+}
+
+function applySpeakingIndicator(seat, isSpeaking) {
+  if (isSpeaking) speakingSeats.add(seat);
+  else speakingSeats.delete(seat);
+
+  // Update lobby seat card
+  const lobbyCard = document.querySelector(`#seatsGrid .seat-card[data-seat="${seat}"]`);
+  if (lobbyCard) lobbyCard.classList.toggle("voice-speaking", isSpeaking);
+
+  // Update table visual seat & southInfo
+  if (roomState && roomState.seats) {
+    const n = roomState.seats.length;
+    const vIdx = (seat - roomState.mySeat + n) % n;
+    const seatEl = el(`vseat${vIdx}`);
+    if (seatEl) seatEl.classList.toggle("voice-speaking", isSpeaking);
+    if (vIdx === 0) {
+      const si = el("southInfo");
+      if (si) si.classList.toggle("voice-speaking", isSpeaking);
+    }
+  }
+}
+
+const voice = new VoiceManager({
+  apiBase: API_BASE,
+  sendMsg: (payload) => sendMsg(payload),
+  onStateChange: () => renderVoiceBar(),
+  onSpeakingChange: (seat, speaking) => applySpeakingIndicator(seat, speaking),
+  onError: (errKey) => showGameError(errKey),
+});
+window.__shengjiVoice = voice;
+
+function renderVoiceBar() {
+  const bar = el("voiceBar");
+  if (!bar) return;
+  const inRoom = !!roomState;
+  bar.classList.toggle("hidden", !inRoom);
+  if (!inRoom) return;
+
+  const joinBtn = el("btnVoiceJoin");
+  const rejoinBtn = el("btnVoiceRejoin");
+  const controls = el("voiceControls");
+  const muteBtn = el("btnVoiceMute");
+  const spkBtn = el("btnVoiceSpeaker");
+  const leaveBtn = el("btnVoiceLeave");
+  const countEl = el("voicePeerCount");
+  const wechatEl = el("wechatVoiceHint");
+
+  const inVoiceCount = roomState.seats.filter((s) => s.type === "human" && s.connected && s.voiceJoined).length;
+
+  joinBtn.classList.toggle("hidden", voice.joined || voice.needsRejoinTap);
+  joinBtn.disabled = voice.joining;
+  joinBtn.textContent = voice.joining ? S().voiceJoining : S().voiceJoin;
+
+  rejoinBtn.classList.toggle("hidden", voice.joined || !voice.needsRejoinTap);
+  rejoinBtn.textContent = S().voiceRejoin;
+
+  controls.classList.toggle("hidden", !voice.joined);
+  muteBtn.textContent = voice.muted ? S().voiceMicMuted : S().voiceMicOn;
+  muteBtn.classList.toggle("is-muted", voice.muted);
+  spkBtn.textContent = voice.speakerOn ? S().voiceSpkOn : S().voiceSpkOff;
+  spkBtn.classList.toggle("is-off", !voice.speakerOn);
+  leaveBtn.textContent = S().voiceLeave;
+
+  countEl.classList.toggle("hidden", inVoiceCount === 0);
+  if (inVoiceCount > 0) countEl.textContent = S().voiceInCall(inVoiceCount);
+
+  wechatEl.classList.toggle("hidden", !isWeChatBrowser());
+  wechatEl.textContent = S().wechatHint;
+}
+
+function voiceBadgeHtml(s) {
+  if (!s || s.type !== "human" || !s.voiceJoined) return "";
+  return s.voiceMuted
+    ? `<span class="voice-badge muted" title="Muted">🔇</span>`
+    : `<span class="voice-badge" title="In Voice">🎙</span>`;
+}
 let lang = storeGet(STORAGE_LANG) || "zh";
 let soundEnabled = storeGet(STORAGE_SOUND) !== "false";
 
@@ -369,6 +461,9 @@ function removedFromRoom(code) {
 }
 
 function resetToHome(keepUrlCode = null) {
+  if (roomCode) setVoiceWanted(roomCode, false);
+  voice.leave({ notifyServer: false });
+  speakingSeats.clear();
   disconnectSocket();
   roomCode = null;
   playerToken = null;
@@ -475,7 +570,11 @@ function connectWs() {
       removedFromRoom(roomCode);
       return;
     }
-    if (msg.type === "state") {
+    if (msg.type === "voice_signal") {
+      voice.handleSignal(msg);
+    } else if (msg.type === "voice_peer_left") {
+      voice.handlePeerLeft(msg.seat);
+    } else if (msg.type === "state") {
       updateRoomUrl(msg.code);
       handleStateUpdate(msg);
     } else if (msg.type === "error") {
@@ -527,6 +626,24 @@ function sendMsg(payload) {
 function handleStateUpdate(nextState) {
   const prevPhase = roomState?.match?.phase;
   roomState = nextState;
+
+  if (voice.joined) {
+    // If server lost our voiceJoined flag after a brief WS reconnect, re-announce it
+    const mySeatObj = roomState.seats[roomState.mySeat];
+    if (mySeatObj && !mySeatObj.voiceJoined) {
+      sendMsg({ type: "voice_state", joined: true, muted: voice.muted });
+    }
+    voice.syncPeers(roomState.seats, roomState.mySeat);
+  } else if (!voice.joining && !voice.needsRejoinTap && roomCode && getVoiceWanted(roomCode)) {
+    // Attempt automatic voice restore after page reload / reconnect
+    voice.join({
+      roomCode,
+      token: playerToken,
+      mySeat: roomState.mySeat,
+      seats: roomState.seats,
+      silentAuto: true,
+    });
+  }
 
   // Prune selected card IDs that are no longer in my hand
   const myHand = roomState.match?.hand?.myHand || [];
@@ -681,6 +798,7 @@ function renderAll() {
     el("roomChip").innerHTML = `<span class="conn-dot ${connStatus === "connected" ? "" : "reconnecting"}"></span>${roomState.code}`;
   }
 
+  renderVoiceBar();
   if (inLobby) renderLobby();
   if (inGame) renderGameTable();
 }
@@ -736,7 +854,7 @@ function renderLobby() {
     const teamClass = sIdx % 2 === 0 ? "team0" : "team1";
     const isMine = sIdx === roomState.mySeat;
     const card = document.createElement("div");
-    card.className = `seat-card ${teamClass}${isMine ? " mine" : ""}`;
+    card.className = `seat-card ${teamClass}${isMine ? " mine" : ""}${speakingSeats.has(sIdx) ? " voice-speaking" : ""}`;
     card.dataset.seat = String(sIdx);
 
     const dirLabel = is6p ? S().seatDirs6[sIdx] : S().seatDirs[sIdx];
@@ -749,6 +867,7 @@ function renderLobby() {
       if (s.isHost) statusHtml += `<span class="mini-pill">${S().hostTag}</span>`;
       if (isMine) statusHtml += `<span class="mini-pill">${S().youTag}</span>`;
       if (!s.connected) statusHtml += `<span class="offline-badge">${S().offlineTag}</span>`;
+      statusHtml += voiceBadgeHtml(s);
     } else if (s.type === "bot") {
       statusHtml += `<span class="mini-pill">${S().botTag}</span>`;
     }
@@ -871,6 +990,8 @@ function renderGameTable() {
     seatEl.classList.toggle("turn-active", isTurn);
     seatEl.classList.toggle("team-ally", is6p && sIdx % 2 === roomState.mySeat % 2);
     seatEl.classList.toggle("team-opp", is6p && sIdx % 2 !== roomState.mySeat % 2);
+    seatEl.classList.toggle("voice-speaking", speakingSeats.has(sIdx));
+    if (v === 0) el("southInfo").classList.toggle("voice-speaking", speakingSeats.has(sIdx));
     if (v === 0) {
       el("southInfo").classList.toggle("turn-active", isTurn);
       el("vsouthTableName").textContent = `${dir} · ${seatInfo.name}`;
@@ -884,6 +1005,7 @@ function renderGameTable() {
     if (seatInfo.botTakeover) {
       nameHtml += `<span class="takeover-badge">${S().takeoverTag}</span>`;
     }
+    nameHtml += voiceBadgeHtml(seatInfo);
     nameEl.innerHTML = nameHtml;
 
     // Host quick Bot Takeover button right on disconnected seat
@@ -1382,6 +1504,26 @@ function init() {
     b.addEventListener("click", () => {
       sendMsg({ type: "update_settings", numPlayers: Number(b.dataset.val) === 6 ? 6 : 4 });
     });
+  });
+  const doJoinVoice = async () => {
+    if (!roomState || !roomCode || !playerToken) return;
+    unlockAudio();
+    const ok = await voice.join({
+      roomCode,
+      token: playerToken,
+      mySeat: roomState.mySeat,
+      seats: roomState.seats,
+      silentAuto: false,
+    });
+    if (ok) setVoiceWanted(roomCode, true);
+  };
+  el("btnVoiceJoin").addEventListener("click", doJoinVoice);
+  el("btnVoiceRejoin").addEventListener("click", doJoinVoice);
+  el("btnVoiceMute").addEventListener("click", () => voice.toggleMute());
+  el("btnVoiceSpeaker").addEventListener("click", () => voice.toggleSpeaker());
+  el("btnVoiceLeave").addEventListener("click", () => {
+    if (roomCode) setVoiceWanted(roomCode, false);
+    voice.leave({ notifyServer: true });
   });
   el("btnCreateRoom").addEventListener("click", createRoom);
   el("btnReturnRoom").addEventListener("click", () => {

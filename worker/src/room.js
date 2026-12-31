@@ -25,17 +25,24 @@ import {
   getNextAlarmAt,
   sanitizeStateForSeat,
   findSeatByToken,
+  setVoiceState,
+  routeVoiceSignal,
 } from "./roomLogic.js";
 
-const MAX_MSG_BYTES = 8192;
+const MAX_MSG_BYTES = 16384;
 const RATE_WINDOW_MS = 10_000;
 const MAX_MSGS_PER_WINDOW = 40;
+const MAX_VOICE_SIGNALS_PER_WINDOW = 160;
+const DEFAULT_STUN_SERVERS = [
+  { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"] },
+];
 
 export class ShengjiRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.room = null;
     this.rateBuckets = new Map();
+    this.voiceRateBuckets = new Map();
 
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
@@ -99,6 +106,51 @@ export class ShengjiRoom extends DurableObject {
     } catch {
       // Ignore
     }
+  }
+
+  checkVoiceRateLimit(token) {
+    const now = Date.now();
+    let bucket = this.voiceRateBuckets.get(token);
+    if (!bucket || now - bucket.start > RATE_WINDOW_MS) {
+      bucket = { start: now, count: 0 };
+      this.voiceRateBuckets.set(token, bucket);
+    }
+    bucket.count += 1;
+    return bucket.count <= MAX_VOICE_SIGNALS_PER_WINDOW;
+  }
+
+  async mintIceServers() {
+    const keyId = this.env?.TURN_KEY_ID;
+    const apiToken = this.env?.TURN_KEY_API_TOKEN;
+    if (!keyId || !apiToken) {
+      return { iceServers: DEFAULT_STUN_SERVERS, hasTurn: false };
+    }
+    try {
+      const resp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate-ice-servers`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ttl: 3600 }),
+        }
+      );
+      if (!resp.ok) {
+        return { iceServers: DEFAULT_STUN_SERVERS, hasTurn: false };
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        const hasTurn = data.iceServers.some((s) =>
+          (Array.isArray(s.urls) ? s.urls : [s.urls]).some((u) => String(u).startsWith("turn"))
+        );
+        return { iceServers: data.iceServers, hasTurn };
+      }
+    } catch {
+      // Fall back to public Cloudflare STUN
+    }
+    return { iceServers: DEFAULT_STUN_SERVERS, hasTurn: false };
   }
 
   checkRateLimit(token) {
@@ -183,6 +235,20 @@ export class ShengjiRoom extends DurableObject {
       return Response.json({ ok: findSeatByToken(this.room, body.token) !== -1 });
     }
 
+    // 3b. Short-lived ICE/TURN credentials (room members only)
+    if (request.method === "POST" && url.pathname.endsWith("/voice-ice")) {
+      if (!this.room) {
+        return Response.json({ ok: false, error: "room_not_found" }, { status: 404 });
+      }
+      const body = await request.json().catch(() => ({}));
+      const token = String(body.token || "");
+      if (findSeatByToken(this.room, token) === -1) {
+        return Response.json({ ok: false, error: "not_in_room" }, { status: 403 });
+      }
+      const { iceServers, hasTurn } = await this.mintIceServers();
+      return Response.json({ ok: true, iceServers, hasTurn });
+    }
+
     // 4. WebSocket upgrade (Hibernation API)
     if (url.pathname.endsWith("/ws")) {
       if (!this.room) {
@@ -239,15 +305,32 @@ export class ShengjiRoom extends DurableObject {
       this.sendJson(ws, { type: "error", error: "message_too_large" });
       return;
     }
-    if (!this.checkRateLimit(att.token)) {
-      this.sendJson(ws, { type: "error", error: "rate_limited" });
-      return;
-    }
-
     let msg;
     try {
       msg = JSON.parse(message);
     } catch {
+      return;
+    }
+
+    if (msg.type === "voice_signal") {
+      if (!this.checkVoiceRateLimit(att.token)) {
+        this.sendJson(ws, { type: "error", error: "rate_limited" });
+        return;
+      }
+      const routed = routeVoiceSignal(this.room, att.token, {
+        toSeat: msg.toSeat,
+        signalType: msg.signalType,
+        payload: msg.payload,
+      });
+      if (!routed.ok) return;
+      for (const targetWs of this.ctx.getWebSockets(routed.targetToken)) {
+        this.sendJson(targetWs, routed.message);
+      }
+      return;
+    }
+
+    if (!this.checkRateLimit(att.token)) {
+      this.sendJson(ws, { type: "error", error: "rate_limited" });
       return;
     }
 
@@ -264,6 +347,12 @@ export class ShengjiRoom extends DurableObject {
       }
       this.saveRoom();
       for (const socket of this.ctx.getWebSockets(kicked.removedToken)) this.notifyRemoved(socket);
+      for (const socket of this.ctx.getWebSockets()) {
+        const sAtt = socket.deserializeAttachment();
+        if (sAtt && sAtt.token && sAtt.token !== kicked.removedToken) {
+          this.sendJson(socket, { type: "voice_peer_left", seat: kicked.seat });
+        }
+      }
       await this.scheduleAlarm();
       this.broadcastState();
       return;
@@ -315,6 +404,9 @@ export class ShengjiRoom extends DurableObject {
         break;
       case "continue_trick":
         res = handleContinueTrick(this.room, att.token, now);
+        break;
+      case "voice_state":
+        res = setVoiceState(this.room, att.token, { joined: msg.joined, muted: msg.muted }, now);
         break;
       default:
         res = { ok: false, error: "unknown_action" };
