@@ -95,6 +95,7 @@ export const STRINGS = {
       err_must_follow_pair: "有对子必须跟对子",
       err_must_follow_tractor: "有拖拉机必须跟拖拉机",
       network: "网络连接失败，请稍后重试",
+      nickname_online: "该昵称已有玩家在线。请回原设备操作，或换一个昵称加入。",
     },
     rulesHtml: `
       <p><strong>人数与搭档：</strong>4人两副牌（108张），南北一家、东西一家，空位可由电脑补位。</p>
@@ -198,6 +199,7 @@ export const STRINGS = {
       err_must_follow_pair: "Must follow with a pair",
       err_must_follow_tractor: "Must follow with a tractor",
       network: "Network error — please try again",
+      nickname_online: "A player with this nickname is online. Use your original device or join with another nickname.",
     },
     rulesHtml: `
       <p><strong>4 Players, 2 Decks (108 cards):</strong> Opposite seats are partners (South/North vs East/West). Empty seats can be filled with AI bots.</p>

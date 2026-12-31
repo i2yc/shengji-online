@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#0d4a2d" />
   <title>升级联机版 · Sheng Ji Online — Judy Builds Apps</title>
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link rel="stylesheet" href="./styles.css?v=20261231-hand" />
+  <link rel="stylesheet" href="./styles.css?v=20261231-rejoin" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -42,6 +42,10 @@
       <div class="online-hero">
         <h1 id="entryTitle">升级联机版</h1>
         <p id="entrySub">和朋友手机同桌实时打升级（双副牌 · 支持电脑补位）</p>
+      </div>
+
+      <div class="online-card hidden" id="returnRoomCard">
+        <button type="button" class="btn btn-primary full-btn" id="btnReturnRoom">回到房间</button>
       </div>
 
       <div class="online-card">
@@ -119,6 +123,7 @@
         </div>
       </div>
 
+<div class="small-note hidden" id="lobbyHostOffline" role="status"></div>
       <div class="error-inline hidden" id="lobbyError"></div>
 
       <div style="display:flex; gap:8px;">
@@ -206,6 +211,7 @@
       <div class="hand-rows" id="handRows" aria-label="你的手牌"></div>
     </section>
 
+    <div class="small-note hidden" id="gameHostOffline" role="status" style="margin:0;padding:3px 8px;text-align:center;flex-shrink:0;"></div>
     <footer class="app-footer" id="appFooter">© 2026 Judy Builds Apps · 升级联机版 · 免费无广告</footer>
   </div>
 
@@ -220,6 +226,6 @@
     </div>
   </div>
 
-  <script type="module" src="./src/ui/app.js?v=20261231-hand"></script>
+  <script type="module" src="./src/ui/app.js?v=20261231-rejoin"></script>
 </body>
 </html>

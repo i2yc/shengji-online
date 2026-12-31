@@ -4,7 +4,7 @@
   "description": "Multiplayer Chinese Sheng Ji (升级 / Tractor) online rooms — Judy Builds Apps",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/roomLogic.test.js"
+    "test": "node --test tests/roomLogic.test.js tests/rejoin.test.js"
   },
   "author": "Judy Builds Apps",
   "license": "MIT"

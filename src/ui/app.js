@@ -28,9 +28,36 @@ const STORAGE_NICK = "shengji_online_nick";
 const STORAGE_LANG = "shengji_online_lang";
 const STORAGE_SOUND = "shengji_online_sound";
 const STORAGE_TOKENS = "shengji_online_tokens_v1";
+const STORAGE_LAST_ROOM = "shengji_online_last_room_v1";
+const ROOM_CODE_RE = /^[A-Z2-9]{4,6}$/;
+const memoryStorage = new Map();
 
-let lang = localStorage.getItem(STORAGE_LANG) || "zh";
-let soundEnabled = localStorage.getItem(STORAGE_SOUND) !== "false";
+function storeGet(key) {
+  try {
+    const value = localStorage.getItem(key);
+    if (value !== null) return value;
+  } catch {}
+  try {
+    const value = sessionStorage.getItem(key);
+    if (value !== null) return value;
+  } catch {}
+  return memoryStorage.has(key) ? memoryStorage.get(key) : null;
+}
+
+function storeSet(key, value) {
+  memoryStorage.set(key, value);
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {}
+  try {
+    if (value === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
+  } catch {}
+}
+
+let lang = storeGet(STORAGE_LANG) || "zh";
+let soundEnabled = storeGet(STORAGE_SOUND) !== "false";
 
 let roomCode = null;
 let playerToken = null;
@@ -50,28 +77,56 @@ let summaryShownForRound = 0;
 const el = (id) => document.getElementById(id);
 const S = () => STRINGS[lang];
 
+function roomTokenKey(code) {
+  return "shengji_online_token_" + code.toUpperCase();
+}
+
 function loadTokens() {
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_TOKENS) || "{}");
+    const map = JSON.parse(storeGet(STORAGE_TOKENS) || "{}");
+    return map && typeof map === "object" && !Array.isArray(map) ? map : {};
   } catch {
     return {};
   }
 }
 
 function saveRoomToken(code, token) {
+  code = code.toUpperCase();
   const map = loadTokens();
-  map[code.toUpperCase()] = token;
-  localStorage.setItem(STORAGE_TOKENS, JSON.stringify(map));
+  map[code] = token;
+  storeSet(STORAGE_TOKENS, JSON.stringify(map));
+  storeSet(roomTokenKey(code), token);
+  storeSet(STORAGE_LAST_ROOM, code);
 }
 
 function getRoomToken(code) {
-  return loadTokens()[code.toUpperCase()] || null;
+  if (!code) return null;
+  code = code.toUpperCase();
+  return storeGet(roomTokenKey(code)) || loadTokens()[code] || null;
 }
 
 function clearRoomToken(code) {
+  code = code.toUpperCase();
   const map = loadTokens();
-  delete map[code.toUpperCase()];
-  localStorage.setItem(STORAGE_TOKENS, JSON.stringify(map));
+  delete map[code];
+  storeSet(STORAGE_TOKENS, JSON.stringify(map));
+  storeSet(roomTokenKey(code), null);
+  if (storeGet(STORAGE_LAST_ROOM) === code) storeSet(STORAGE_LAST_ROOM, null);
+}
+
+function lastSavedRoom() {
+  const last = storeGet(STORAGE_LAST_ROOM);
+  if (ROOM_CODE_RE.test(last || "") && getRoomToken(last)) return last;
+  // Migrate sessions saved before the home screen remembered the last room.
+  const previous = Object.keys(loadTokens()).filter((c) => ROOM_CODE_RE.test(c) && getRoomToken(c));
+  return previous.length ? previous[previous.length - 1] : null;
+}
+
+function updateRoomUrl(code) {
+  const url = new URL(window.location.href);
+  if (code) url.searchParams.set("room", code.toUpperCase());
+  else url.searchParams.delete("room");
+  if (url.toString() !== window.location.href) window.history.replaceState({}, "", url.toString());
 }
 
 function inviteUrl(code) {
@@ -180,7 +235,7 @@ async function createRoom() {
   unlockAudio();
   clearEntryError();
   const name = el("nicknameInput").value.trim() || "Judy";
-  localStorage.setItem(STORAGE_NICK, name);
+  storeSet(STORAGE_NICK, name);
   el("btnCreateRoom").disabled = true;
   try {
     const resp = await fetch(`${API_BASE}/api/rooms`, {
@@ -205,52 +260,85 @@ async function joinRoomByCode(rawCode, existingToken = null) {
   unlockAudio();
   clearEntryError();
   const code = (rawCode || "").trim().toUpperCase();
-  if (!/^[A-Z2-9]{4,6}$/.test(code)) {
+  if (!ROOM_CODE_RE.test(code)) {
     showEntryError(S().errors.invalid_room_code);
     return;
   }
-  const name = el("nicknameInput").value.trim() || localStorage.getItem(STORAGE_NICK) || "";
-  if (name) localStorage.setItem(STORAGE_NICK, name);
+  const name = el("nicknameInput").value.trim() || storeGet(STORAGE_NICK) || "";
+  if (name) storeSet(STORAGE_NICK, name);
   el("btnJoinRoom").disabled = true;
+  el("btnReturnRoom").disabled = true;
   try {
     const tokenToTry = existingToken || getRoomToken(code);
-    const resp = await fetch(`${API_BASE}/api/rooms/${code}/join`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name || undefined, token: tokenToTry || undefined }),
-    });
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      showEntryError(S().errors[data.error] || data.error || S().errors.network);
-      return;
+    let data;
+    // The server may need a moment to notice that the previous page closed.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const resp = await fetch(`${API_BASE}/api/rooms/${code}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name || undefined, token: tokenToTry || undefined }),
+      });
+      data = await resp.json();
+      if (resp.ok && data.ok) {
+        enterRoom(code, data.token);
+        return;
+      }
+      if (data.error === "nickname_online" && attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        continue;
+      }
+      break;
     }
-    enterRoom(code, data.token);
+    if (data?.error === "room_not_found") clearRoomToken(code);
+    showEntryError(S().errors[data?.error] || data?.error || S().errors.network);
+    renderAll();
   } catch {
     showEntryError(S().errors.network);
   } finally {
     el("btnJoinRoom").disabled = false;
+    el("btnReturnRoom").disabled = false;
+  }
+}
+
+function disconnectSocket(reason = "leave") {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (pingInterval) clearInterval(pingInterval);
+  pingInterval = null;
+  const old = ws;
+  ws = null;
+  if (old) {
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try {
+      if (old.readyState === WebSocket.CONNECTING) {
+        old.onopen = () => old.close(1000, reason);
+      } else {
+        old.close(1000, reason);
+      }
+    } catch {}
   }
 }
 
 function enterRoom(code, token) {
-  roomCode = code.toUpperCase();
+  code = code.toUpperCase();
+  if (roomCode !== code || playerToken !== token) {
+    roomState = null;
+    selectedIds.clear();
+    lastHandledEventSeq = 0;
+    summaryShownForRound = 0;
+  }
+  roomCode = code;
   playerToken = token;
   saveRoomToken(roomCode, playerToken);
-  const url = new URL(window.location.href);
-  url.searchParams.set("room", roomCode);
-  window.history.replaceState({}, "", url.toString());
+  updateRoomUrl(roomCode);
   connectWs();
 }
 
-function leaveRoom() {
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  if (pingInterval) clearInterval(pingInterval);
-  if (ws) {
-    ws.onclose = null;
-    try { ws.close(1000, "leave"); } catch {}
-    ws = null;
-  }
-  if (roomCode) clearRoomToken(roomCode);
+function resetToHome(keepUrlCode = null) {
+  disconnectSocket();
   roomCode = null;
   playerToken = null;
   roomState = null;
@@ -258,19 +346,56 @@ function leaveRoom() {
   lastHandledEventSeq = 0;
   summaryShownForRound = 0;
   connStatus = "disconnected";
-  const url = new URL(window.location.href);
-  url.searchParams.delete("room");
-  window.history.replaceState({}, "", url.toString());
+  updateRoomUrl(keepUrlCode);
+  if (keepUrlCode) el("roomCodeInput").value = keepUrlCode;
   closeModal();
   renderAll();
 }
 
+function leaveRoom() {
+  // Exiting only disconnects. Keep the seat and identity reserved for returning.
+  resetToHome();
+}
+
+let lastPongAt = 0;
+
+function scheduleReconnect() {
+  if (pingInterval) clearInterval(pingInterval);
+  pingInterval = null;
+  if (!roomCode || reconnectTimer) return;
+  connStatus = "reconnecting";
+  renderConnectionIndicator();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    reconnectDelay = Math.min(8000, Math.floor(reconnectDelay * 1.6));
+    connectWs();
+  }, reconnectDelay);
+}
+
+let checkingRoom = false;
+async function checkUnavailableRoom() {
+  if (checkingRoom || !roomCode) return;
+  checkingRoom = true;
+  const code = roomCode;
+  const token = playerToken;
+  try {
+    const resp = await fetch(`${API_BASE}/api/rooms/${code}/info`);
+    if (roomCode !== code || playerToken !== token) return;
+    if (resp.status === 404) {
+      clearRoomToken(code);
+      resetToHome(code);
+      showEntryError(S().errors.room_not_found);
+    }
+  } catch {
+    // Temporary network failure; keep retrying with the same identity.
+  } finally {
+    checkingRoom = false;
+  }
+}
+
 function connectWs() {
   if (!roomCode || !playerToken) return;
-  if (ws) {
-    ws.onclose = null;
-    try { ws.close(); } catch {}
-  }
+  disconnectSocket("reconnect");
   connStatus = "reconnecting";
   renderConnectionIndicator();
 
@@ -280,18 +405,25 @@ function connectWs() {
   ws = socket;
 
   socket.onopen = () => {
+    if (ws !== socket) return;
     connStatus = "connected";
     reconnectDelay = 800;
+    lastPongAt = Date.now();
     renderConnectionIndicator();
     if (pingInterval) clearInterval(pingInterval);
     pingInterval = setInterval(() => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send("ping");
+      if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastPongAt > 65000) {
+        connectWs();
+        return;
       }
+      socket.send("ping");
     }, 25000);
   };
 
   socket.onmessage = (ev) => {
+    if (ws !== socket) return;
+    lastPongAt = Date.now();
     if (ev.data === "pong") return;
     let msg;
     try {
@@ -300,6 +432,7 @@ function connectWs() {
       return;
     }
     if (msg.type === "state") {
+      updateRoomUrl(msg.code);
       handleStateUpdate(msg);
     } else if (msg.type === "error") {
       showGameError(msg.error);
@@ -308,20 +441,33 @@ function connectWs() {
     }
   };
 
-  socket.onclose = () => {
-    if (pingInterval) clearInterval(pingInterval);
-    if (!roomCode) return;
-    connStatus = "reconnecting";
-    renderConnectionIndicator();
-    reconnectTimer = setTimeout(() => {
-      reconnectDelay = Math.min(8000, Math.floor(reconnectDelay * 1.6));
-      connectWs();
-    }, reconnectDelay);
+  socket.onclose = (ev) => {
+    if (ws !== socket) return;
+    ws = null;
+    if (ev.reason === "replaced") {
+      // Another tab/browser took over this seat; don't make the two fight.
+      resetToHome();
+      return;
+    }
+    scheduleReconnect();
+    checkUnavailableRoom();
   };
 
   socket.onerror = () => {
+    if (ws !== socket) return;
     try { socket.close(); } catch {}
   };
+}
+
+function resumeConnection() {
+  if (!roomCode || !playerToken) return;
+  updateRoomUrl(roomCode);
+  if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+    reconnectDelay = 800;
+    connectWs();
+  } else if (ws.readyState === WebSocket.OPEN) {
+    ws.send("ping");
+  }
 }
 
 function sendMsg(payload) {
@@ -441,6 +587,26 @@ function renderAll() {
   renderConnectionIndicator();
 
   const inRoom = !!roomState;
+  const previousRoom = lastSavedRoom();
+  el("returnRoomCard").classList.toggle("hidden", inRoom || !previousRoom);
+  if (previousRoom) {
+    el("btnReturnRoom").textContent = lang === "zh"
+      ? "回到房间 " + previousRoom
+      : "Return to room " + previousRoom;
+  }
+  const host = inRoom ? roomState.seats.find((s) => s.isHost) : null;
+  const hostOffline = !!host && !host.connected;
+  const hostNotice = hostOffline
+    ? (lang === "zh"
+      ? "房主 " + host.name + " 暂时掉线，回来后仍是房主。"
+      : "Host " + host.name + " is offline and will remain host on return.")
+    : "";
+  for (const id of ["lobbyHostOffline", "gameHostOffline"]) {
+    el(id).textContent = hostNotice;
+    el(id).classList.toggle("hidden", !hostOffline || (id === "lobbyHostOffline"
+      ? roomState.status === "playing"
+      : roomState.status !== "playing"));
+  }
   const inGame = inRoom && roomState.status === "playing" && !!roomState.match;
   const inLobby = inRoom && !inGame;
 
@@ -542,6 +708,13 @@ function renderLobby() {
   });
 }
 
+function canManageOfflineSeat(s) {
+  if (!roomState || !s || s.type !== "human" || s.seat === roomState.mySeat) return false;
+  if (roomState.isHost) return true;
+  const host = roomState.seats.find((seat) => seat.isHost);
+  return roomState.status === "playing" && !!host && !host.connected && !s.connected;
+}
+
 function visualToSeat(vIdx) {
   return (roomState.mySeat + vIdx) % 4;
 }
@@ -594,7 +767,7 @@ function renderGameTable() {
     nameEl.innerHTML = nameHtml;
 
     // Host quick Bot Takeover button right on disconnected seat
-    if (roomState.isHost && seatInfo.type === "human" && sIdx !== roomState.mySeat && (!seatInfo.connected || seatInfo.botTakeover)) {
+    if (canManageOfflineSeat(seatInfo) && (!seatInfo.connected || seatInfo.botTakeover)) {
       const tb = document.createElement("button");
       tb.type = "button";
       tb.className = "takeover-btn";
@@ -923,7 +1096,7 @@ function openRoomModal() {
     row.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.07);font-size:13px;";
     const statusText = s.type === "bot" ? S().botTag : s.connected ? S().connected : S().offlineTag;
     row.innerHTML = `<span>${S().seatDirs[s.seat]} · ${s.name || S().emptySeat} (${statusText})</span>`;
-    if (roomState.isHost && s.type === "human" && s.seat !== roomState.mySeat) {
+    if (canManageOfflineSeat(s)) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "mini-pill";
@@ -1060,10 +1233,29 @@ async function shareRoom() {
 // ---------------------------------------------------------------------------
 
 function init() {
-  const savedNick = localStorage.getItem(STORAGE_NICK);
+  const savedNick = storeGet(STORAGE_NICK);
   if (savedNick) el("nicknameInput").value = savedNick;
 
   el("btnCreateRoom").addEventListener("click", createRoom);
+  el("btnReturnRoom").addEventListener("click", () => {
+    const code = lastSavedRoom();
+    if (code) {
+      unlockAudio();
+      clearEntryError();
+      enterRoom(code, getRoomToken(code));
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") resumeConnection();
+  });
+  window.addEventListener("pageshow", resumeConnection);
+  window.addEventListener("online", resumeConnection);
+  window.addEventListener("popstate", () => {
+    const code = (new URLSearchParams(window.location.search).get("room") || "").trim().toUpperCase();
+    if (code === roomCode) return;
+    if (ROOM_CODE_RE.test(code) && getRoomToken(code)) enterRoom(code, getRoomToken(code));
+    else resetToHome(ROOM_CODE_RE.test(code) ? code : null);
+  });
   el("btnJoinRoom").addEventListener("click", () => joinRoomByCode(el("roomCodeInput").value));
   el("roomCodeInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") joinRoomByCode(el("roomCodeInput").value);
@@ -1102,13 +1294,13 @@ function init() {
 
   el("btnLang").addEventListener("click", () => {
     lang = lang === "zh" ? "en" : "zh";
-    localStorage.setItem(STORAGE_LANG, lang);
+    storeSet(STORAGE_LANG, lang);
     renderAll();
   });
 
   el("btnSound").addEventListener("click", () => {
     soundEnabled = !soundEnabled;
-    localStorage.setItem(STORAGE_SOUND, String(soundEnabled));
+    storeSet(STORAGE_SOUND, String(soundEnabled));
     renderStaticTexts();
   });
 
@@ -1153,6 +1345,7 @@ function init() {
   const urlRoom = params.get("room");
   if (urlRoom) {
     const clean = urlRoom.trim().toUpperCase();
+    if (ROOM_CODE_RE.test(clean)) updateRoomUrl(clean);
     el("roomCodeInput").value = clean;
     const savedToken = getRoomToken(clean);
     if (savedToken) {

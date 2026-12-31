@@ -90,6 +90,10 @@ export function sanitizeName(raw) {
   return raw.replace(/[\r\n\t]/g, " ").trim().slice(0, 16);
 }
 
+function sameNickname(a, b) {
+  return sanitizeName(a).normalize("NFKC").toLowerCase() === sanitizeName(b).normalize("NFKC").toLowerCase();
+}
+
 export function findSeatByToken(room, token) {
   if (!token) return -1;
   return room.seats.findIndex((s) => s.type === "human" && s.token === token);
@@ -114,16 +118,33 @@ export function joinRoom(room, name, token, preferredSeat = null, now = Date.now
   room.lastActivityAt = now;
   const cleanName = sanitizeName(name);
 
-  // Existing player reconnecting
+  // Existing player reconnecting. Preserve the reserved nickname and seat.
   const existing = findSeatByToken(room, token);
   if (existing !== -1) {
     const s = room.seats[existing];
-    if (cleanName) s.name = cleanName;
     s.connected = true;
     s.disconnectedAt = null;
     s.botTakeover = false;
     emitEvent(room, { type: "player_reconnected", seat: existing, name: s.name });
     return { ok: true, seat: existing, token: s.token, reconnected: true };
+  }
+
+  // Another browser may have no token. Only an offline seat can be reclaimed,
+  // and only by entering its nickname within the same room.
+  if (cleanName) {
+    const matches = room.seats.filter((s) => s.type === "human" && sameNickname(s.name, cleanName));
+    if (matches.length) {
+      const offline = matches
+        .filter((s) => !s.connected)
+        .sort((a, b) => Number(b.token === room.hostToken) - Number(a.token === room.hostToken));
+      if (!offline.length) return { ok: false, error: "nickname_online" };
+      const s = offline[0];
+      s.connected = true;
+      s.disconnectedAt = null;
+      s.botTakeover = false;
+      emitEvent(room, { type: "player_reconnected", seat: s.seat, name: s.name });
+      return { ok: true, seat: s.seat, token: s.token, reconnected: true, reclaimed: true };
+    }
   }
 
   if (room.status !== "lobby") {
@@ -284,13 +305,23 @@ export function updateSettings(room, token, patch, now = Date.now()) {
 }
 
 export function setBotTakeover(room, token, targetSeat, enabled, now = Date.now()) {
-  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  const host = room.seats.find((s) => s.type === "human" && s.token === room.hostToken);
+  const actor = findSeatByToken(room, token);
   if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
     return { ok: false, error: "invalid_seat" };
   }
   const s = room.seats[targetSeat];
   if (s.type !== "human") return { ok: false, error: "not_human" };
-  if (s.token === room.hostToken) return { ok: false, error: "cannot_takeover_host" };
+
+  if (token !== room.hostToken) {
+    // While the host is away, other players may let a bot cover offline seats.
+    // This does not transfer the host role.
+    const delegated = actor !== -1 && room.status === "playing" && host && !host.connected &&
+      actor !== targetSeat && !s.connected;
+    if (!delegated) return { ok: false, error: "host_only" };
+  } else if (s.token === room.hostToken) {
+    return { ok: false, error: "cannot_takeover_host" };
+  }
   s.botTakeover = !!enabled;
   room.lastActivityAt = now;
   emitEvent(room, { type: "bot_takeover", seat: targetSeat, enabled: s.botTakeover, name: s.name });

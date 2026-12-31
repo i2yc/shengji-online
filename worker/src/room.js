@@ -151,8 +151,11 @@ export class ShengjiRoom extends DurableObject {
         return Response.json({ ok: false, error: "room_not_found" }, { status: 404 });
       }
       const body = await request.json().catch(() => ({}));
+      if (body.name !== undefined && typeof body.name !== "string") {
+        return Response.json({ ok: false, error: "invalid_name" }, { status: 400 });
+      }
       const token =
-        typeof body.token === "string" && body.token.length >= 8
+        typeof body.token === "string" && findSeatByToken(this.room, body.token) !== -1
           ? body.token
           : crypto.randomUUID();
       const res = joinRoom(this.room, body.name, token, body.seat ?? null, Date.now());
@@ -297,7 +300,9 @@ export class ShengjiRoom extends DurableObject {
     const att = ws.deserializeAttachment();
     if (!att || !att.token) return;
     // Only mark disconnected if no other active socket exists for this token
-    const remaining = this.ctx.getWebSockets(att.token).filter((s) => s !== ws);
+    const remaining = this.ctx.getWebSockets(att.token).filter(
+      (s) => s !== ws && (s.readyState === undefined || s.readyState === 1)
+    );
     if (remaining.length === 0) {
       const seat = findSeatByToken(this.room, att.token);
       if (seat !== -1) {
