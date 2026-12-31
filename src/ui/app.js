@@ -1,0 +1,1122 @@
+// Multiplayer client for Sheng Ji Online (升级联机版).
+// Connects to Cloudflare Worker + SQLite Durable Object via WebSocket Hibernation API.
+
+import {
+  LEVELS,
+  SUIT_SYMBOL,
+  SUIT_COLOR,
+  cardPoints,
+  isTrump,
+  sortHand,
+  formatCardShort,
+  buildLegalFollow,
+} from "../engine/index.js";
+import { STRINGS } from "../i18n/strings.js";
+import {
+  unlockAudio,
+  playCardSnap,
+  playPointCelebration,
+  playHandWinFanfare,
+} from "./sound.js";
+import { renderQrSvg } from "./qrcode.js";
+
+const API_BASE = window.__SHENGJI_API_BASE__ || "https://shengji-online-api.judybuildsapps.workers.dev";
+const WS_BASE = API_BASE.replace(/^http/, "ws");
+const APP_URL = "https://i2yc.github.io/shengji-online/";
+
+const STORAGE_NICK = "shengji_online_nick";
+const STORAGE_LANG = "shengji_online_lang";
+const STORAGE_SOUND = "shengji_online_sound";
+const STORAGE_TOKENS = "shengji_online_tokens_v1";
+
+let lang = localStorage.getItem(STORAGE_LANG) || "zh";
+let soundEnabled = localStorage.getItem(STORAGE_SOUND) !== "false";
+
+let roomCode = null;
+let playerToken = null;
+let roomState = null;
+let ws = null;
+let connStatus = "disconnected"; // connected | reconnecting | disconnected
+let reconnectTimer = null;
+let reconnectDelay = 800;
+let pingInterval = null;
+let countdownInterval = null;
+let lastHandledEventSeq = 0;
+let selectedIds = new Set();
+let errorTimer = null;
+let declToastTimer = null;
+let summaryShownForRound = 0;
+
+const el = (id) => document.getElementById(id);
+const S = () => STRINGS[lang];
+
+function loadTokens() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_TOKENS) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function saveRoomToken(code, token) {
+  const map = loadTokens();
+  map[code.toUpperCase()] = token;
+  localStorage.setItem(STORAGE_TOKENS, JSON.stringify(map));
+}
+
+function getRoomToken(code) {
+  return loadTokens()[code.toUpperCase()] || null;
+}
+
+function clearRoomToken(code) {
+  const map = loadTokens();
+  delete map[code.toUpperCase()];
+  localStorage.setItem(STORAGE_TOKENS, JSON.stringify(map));
+}
+
+function inviteUrl(code) {
+  return `${APP_URL}?room=${encodeURIComponent(code)}`;
+}
+
+function cardColorClass(card) {
+  if (card.suit === "JOKER") return card.rank === "BJ" ? "red joker" : "black joker";
+  return SUIT_COLOR[card.suit] === "red" ? "red" : "black";
+}
+
+function renderMiniCard(card, levelRank, trumpSuit) {
+  const div = document.createElement("div");
+  const trump = levelRank ? isTrump(card, levelRank, trumpSuit) : false;
+  div.className = `mini-card ${cardColorClass(card)}${trump ? " is-trump" : ""}`;
+  const rText =
+    card.rank === "BJ"
+      ? lang === "zh" ? "大" : "BJ"
+      : card.rank === "SJ"
+        ? lang === "zh" ? "小" : "SJ"
+        : card.rank;
+  const sText = card.suit === "JOKER" ? (lang === "zh" ? "王" : "★") : SUIT_SYMBOL[card.suit];
+  div.innerHTML = `<span class="mc-rank">${rText}</span><span class="mc-suit">${sText}</span>`;
+  return div;
+}
+
+function renderHandCard(card, levelRank, trumpSuit, isSelected) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  const trump = isTrump(card, levelRank, trumpSuit);
+  const pts = cardPoints(card);
+  btn.className = `pcard ${cardColorClass(card)}${trump ? " is-trump" : ""}${pts > 0 ? " is-point" : ""}${isSelected ? " selected" : ""}`;
+  btn.dataset.cardId = card.id;
+  btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+
+  const rText =
+    card.rank === "BJ"
+      ? lang === "zh" ? "大" : "BJ"
+      : card.rank === "SJ"
+        ? lang === "zh" ? "小" : "SJ"
+        : card.rank;
+  const sText = card.suit === "JOKER" ? (lang === "zh" ? "王" : "★") : SUIT_SYMBOL[card.suit];
+  const trumpTag = trump ? `<span class="pc-trump-tag">${lang === "zh" ? "主" : "T"}</span>` : "";
+
+  btn.innerHTML = `
+    <div class="pc-corner">
+      <span class="pc-rank">${rText}</span>
+      <span class="pc-suit">${sText}</span>
+      ${trumpTag}
+    </div>
+    <span class="pc-big-suit">${sText}</span>
+  `;
+  btn.addEventListener("click", () => {
+    unlockAudio();
+    if (selectedIds.has(card.id)) selectedIds.delete(card.id);
+    else selectedIds.add(card.id);
+    renderGameTable();
+  });
+  return btn;
+}
+
+function showEntryError(msg) {
+  const box = el("entryError");
+  box.textContent = msg;
+  box.classList.remove("hidden");
+}
+
+function clearEntryError() {
+  el("entryError").classList.add("hidden");
+}
+
+function showGameError(key) {
+  const msg = S().errors[key] || key;
+  const toast = el("errorToast");
+  if (!toast) return;
+  toast.textContent = msg;
+  toast.classList.remove("hidden");
+  clearTimeout(errorTimer);
+  errorTimer = setTimeout(() => toast.classList.add("hidden"), 2600);
+}
+
+function showDeclToast(text) {
+  const toast = el("declarationToast");
+  if (!toast) return;
+  toast.textContent = text;
+  toast.classList.remove("hidden");
+  clearTimeout(declToastTimer);
+  declToastTimer = setTimeout(() => toast.classList.add("hidden"), 2400);
+}
+
+function spawnPointCelebration(points) {
+  const layer = el("celebrationLayer");
+  if (!layer) return;
+  const pop = document.createElement("div");
+  pop.className = "score-pop";
+  pop.textContent = `+${points}${lang === "zh" ? " 分 ✨" : " pts ✨"}`;
+  layer.appendChild(pop);
+  setTimeout(() => pop.remove(), 1700);
+}
+
+// ---------------------------------------------------------------------------
+// API & WebSocket Connection
+// ---------------------------------------------------------------------------
+
+async function createRoom() {
+  unlockAudio();
+  clearEntryError();
+  const name = el("nicknameInput").value.trim() || "Judy";
+  localStorage.setItem(STORAGE_NICK, name);
+  el("btnCreateRoom").disabled = true;
+  try {
+    const resp = await fetch(`${API_BASE}/api/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      showEntryError(S().errors[data.error] || data.error || S().errors.network);
+      return;
+    }
+    enterRoom(data.code, data.token);
+  } catch {
+    showEntryError(S().errors.network);
+  } finally {
+    el("btnCreateRoom").disabled = false;
+  }
+}
+
+async function joinRoomByCode(rawCode, existingToken = null) {
+  unlockAudio();
+  clearEntryError();
+  const code = (rawCode || "").trim().toUpperCase();
+  if (!/^[A-Z2-9]{4,6}$/.test(code)) {
+    showEntryError(S().errors.invalid_room_code);
+    return;
+  }
+  const name = el("nicknameInput").value.trim() || localStorage.getItem(STORAGE_NICK) || "";
+  if (name) localStorage.setItem(STORAGE_NICK, name);
+  el("btnJoinRoom").disabled = true;
+  try {
+    const tokenToTry = existingToken || getRoomToken(code);
+    const resp = await fetch(`${API_BASE}/api/rooms/${code}/join`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name || undefined, token: tokenToTry || undefined }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      showEntryError(S().errors[data.error] || data.error || S().errors.network);
+      return;
+    }
+    enterRoom(code, data.token);
+  } catch {
+    showEntryError(S().errors.network);
+  } finally {
+    el("btnJoinRoom").disabled = false;
+  }
+}
+
+function enterRoom(code, token) {
+  roomCode = code.toUpperCase();
+  playerToken = token;
+  saveRoomToken(roomCode, playerToken);
+  const url = new URL(window.location.href);
+  url.searchParams.set("room", roomCode);
+  window.history.replaceState({}, "", url.toString());
+  connectWs();
+}
+
+function leaveRoom() {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (pingInterval) clearInterval(pingInterval);
+  if (ws) {
+    ws.onclose = null;
+    try { ws.close(1000, "leave"); } catch {}
+    ws = null;
+  }
+  if (roomCode) clearRoomToken(roomCode);
+  roomCode = null;
+  playerToken = null;
+  roomState = null;
+  selectedIds.clear();
+  lastHandledEventSeq = 0;
+  summaryShownForRound = 0;
+  connStatus = "disconnected";
+  const url = new URL(window.location.href);
+  url.searchParams.delete("room");
+  window.history.replaceState({}, "", url.toString());
+  closeModal();
+  renderAll();
+}
+
+function connectWs() {
+  if (!roomCode || !playerToken) return;
+  if (ws) {
+    ws.onclose = null;
+    try { ws.close(); } catch {}
+  }
+  connStatus = "reconnecting";
+  renderConnectionIndicator();
+
+  const socket = new WebSocket(
+    `${WS_BASE}/api/rooms/${encodeURIComponent(roomCode)}/ws?token=${encodeURIComponent(playerToken)}`
+  );
+  ws = socket;
+
+  socket.onopen = () => {
+    connStatus = "connected";
+    reconnectDelay = 800;
+    renderConnectionIndicator();
+    if (pingInterval) clearInterval(pingInterval);
+    pingInterval = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send("ping");
+      }
+    }, 25000);
+  };
+
+  socket.onmessage = (ev) => {
+    if (ev.data === "pong") return;
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (msg.type === "state") {
+      handleStateUpdate(msg);
+    } else if (msg.type === "error") {
+      showGameError(msg.error);
+    } else if (msg.type === "notice") {
+      if (msg.key === "no_decl_yet") showDeclToast(S().noDeclYet);
+    }
+  };
+
+  socket.onclose = () => {
+    if (pingInterval) clearInterval(pingInterval);
+    if (!roomCode) return;
+    connStatus = "reconnecting";
+    renderConnectionIndicator();
+    reconnectTimer = setTimeout(() => {
+      reconnectDelay = Math.min(8000, Math.floor(reconnectDelay * 1.6));
+      connectWs();
+    }, reconnectDelay);
+  };
+
+  socket.onerror = () => {
+    try { socket.close(); } catch {}
+  };
+}
+
+function sendMsg(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function handleStateUpdate(nextState) {
+  const prevPhase = roomState?.match?.phase;
+  roomState = nextState;
+
+  // Prune selected card IDs that are no longer in my hand
+  const myHand = roomState.match?.hand?.myHand || [];
+  const handIdSet = new Set(myHand.map((c) => c.id));
+  for (const id of Array.from(selectedIds)) {
+    if (!handIdSet.has(id)) selectedIds.delete(id);
+  }
+
+  // Handle new events for sounds & toasts
+  const evt = roomState.lastEvent;
+  if (evt && evt.seq > lastHandledEventSeq) {
+    lastHandledEventSeq = evt.seq;
+    if (evt.type === "declaration" && evt.declaration) {
+      const d = evt.declaration;
+      const suitText = S().suitNames[d.suit] || d.suit;
+      const verb = d.overcall
+        ? (lang === "zh" ? "反主" : "overcalled")
+        : (lang === "zh" ? "亮主" : "declared");
+      showDeclToast(`${evt.name || S().seatDirs[d.seat]} ${verb} ${suitText}`);
+      if (soundEnabled) playCardSnap();
+    } else if (evt.type === "play") {
+      if (soundEnabled) playCardSnap();
+      if (evt.trickComplete && evt.completedTrick && evt.completedTrick.points > 0) {
+        const myTeam = roomState.mySeat % 2;
+        const winTeam = evt.completedTrick.winnerSeat % 2;
+        if (winTeam === myTeam) {
+          spawnPointCelebration(evt.completedTrick.points);
+          if (soundEnabled) playPointCelebration();
+        }
+      }
+      if (evt.handComplete && evt.outcome) {
+        const myTeam = roomState.mySeat % 2;
+        if (evt.outcome.winningTeam === myTeam && soundEnabled) {
+          setTimeout(() => playHandWinFanfare(), 450);
+        }
+      }
+    }
+  }
+
+  // Auto-open Hand Summary modal once per completed round
+  if (
+    roomState.match &&
+    (roomState.match.phase === "hand_summary" || roomState.match.phase === "match_over") &&
+    roomState.match.roundNumber !== summaryShownForRound
+  ) {
+    summaryShownForRound = roomState.match.roundNumber;
+    renderAll();
+    openHandSummaryModal();
+    return;
+  }
+  if (prevPhase && prevPhase !== roomState.match?.phase && roomState.match?.phase === "dealing") {
+    closeModal();
+  }
+
+  renderAll();
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+function renderStaticTexts() {
+  document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+  el("brandBadge").textContent = S().brand;
+  el("btnLang").textContent = lang === "zh" ? "EN" : "中文";
+  el("btnSound").textContent = soundEnabled ? "🔊" : "🔇";
+  el("entryTitle").textContent = S().entryTitle;
+  el("entrySub").textContent = S().entrySub;
+  el("lblNickname").textContent = S().lblNickname;
+  el("nicknameInput").placeholder = S().nickPlaceholder;
+  el("btnCreateRoom").textContent = S().btnCreateRoom;
+  el("lblOrJoin").textContent = S().lblOrJoin;
+  el("btnJoinRoom").textContent = S().btnJoinRoom;
+  el("soloLink").textContent = S().soloLink;
+  el("lblRoomCode").textContent = S().lblRoomCode;
+  el("btnCopyLink").textContent = S().btnCopyLink;
+  el("btnShareRoom").textContent = S().btnShareRoom;
+  el("lblSeats").textContent = S().lblSeats;
+  el("lblSeatHint").textContent = S().lblSeatHint;
+  el("btnFillBots").textContent = S().btnFillBots;
+  el("lblThrows").textContent = S().lblThrows;
+  el("btnThrowsOn").textContent = S().throwsOn;
+  el("btnThrowsOff").textContent = S().throwsOff;
+  el("lblDealSpeed").textContent = S().lblDealSpeed;
+  el("lblBotDiff").textContent = S().lblBotDiff;
+  el("btnLeaveLobby").textContent = S().btnLeave;
+  el("btnStartGame").textContent = S().btnStartGame;
+  el("waitingHostNote").textContent = S().waitingHost;
+  el("appFooter").textContent = S().footer;
+  const speedLabels = { slow: S().speedSlow, medium: S().speedMedium, fast: S().speedFast };
+  document.querySelectorAll("#segSpeed .seg-btn").forEach((b) => (b.textContent = speedLabels[b.dataset.val]));
+  const diffLabels = { easy: S().diffEasy, normal: S().diffNormal, hard: S().diffHard };
+  document.querySelectorAll("#segDiff .seg-btn").forEach((b) => (b.textContent = diffLabels[b.dataset.val]));
+}
+
+function renderConnectionIndicator() {
+  const dot = el("lobbyConnDot");
+  const txt = el("lobbyConnText");
+  if (!dot || !txt) return;
+  dot.className = "conn-dot" + (connStatus === "connected" ? "" : connStatus === "reconnecting" ? " reconnecting" : " offline");
+  txt.textContent = connStatus === "connected" ? S().connected : connStatus === "reconnecting" ? S().reconnecting : S().disconnected;
+}
+
+function renderAll() {
+  renderStaticTexts();
+  renderConnectionIndicator();
+
+  const inRoom = !!roomState;
+  const inGame = inRoom && roomState.status === "playing" && !!roomState.match;
+  const inLobby = inRoom && !inGame;
+
+  el("entryView").classList.toggle("hidden", inRoom);
+  el("lobbyView").classList.toggle("hidden", !inLobby);
+  el("tableArea").classList.toggle("hidden", !inGame);
+  el("handDock").classList.toggle("hidden", !inGame);
+
+  el("roomChip").classList.toggle("hidden", !inRoom);
+  el("levelPill").classList.toggle("hidden", !inGame);
+  el("trumpPill").classList.toggle("hidden", !inGame);
+  el("pointsPill").classList.toggle("hidden", !inGame);
+  el("btnSettings").classList.toggle("hidden", !inGame);
+
+  if (inRoom) {
+    el("roomChip").innerHTML = `<span class="conn-dot ${connStatus === "connected" ? "" : "reconnecting"}"></span>${roomState.code}`;
+  }
+
+  if (inLobby) renderLobby();
+  if (inGame) renderGameTable();
+}
+
+function renderLobby() {
+  el("lobbyCode").textContent = roomState.code;
+  const url = inviteUrl(roomState.code);
+  const qrWrap = el("lobbyQr");
+  if (qrWrap.dataset.url !== url) {
+    qrWrap.innerHTML = renderQrSvg(url);
+    qrWrap.dataset.url = url;
+  }
+
+  const grid = el("seatsGrid");
+  grid.innerHTML = "";
+  const order = [0, 2, 1, 3]; // Team 0 (South, North) then Team 1 (East, West)
+  for (const sIdx of order) {
+    const s = roomState.seats[sIdx];
+    const teamClass = sIdx % 2 === 0 ? "team0" : "team1";
+    const isMine = sIdx === roomState.mySeat;
+    const card = document.createElement("div");
+    card.className = `seat-card ${teamClass}${isMine ? " mine" : ""}`;
+    card.dataset.seat = String(sIdx);
+
+    const dirLabel = S().seatDirs[sIdx];
+    const teamBadge = sIdx % 2 === 0 ? (lang === "zh" ? "南北队" : "S/N") : (lang === "zh" ? "东西队" : "E/W");
+
+    let statusHtml = "";
+    if (s.type === "human") {
+      if (s.isHost) statusHtml += `<span class="mini-pill">${S().hostTag}</span>`;
+      if (isMine) statusHtml += `<span class="mini-pill">${S().youTag}</span>`;
+      if (!s.connected) statusHtml += `<span class="offline-badge">${S().offlineTag}</span>`;
+    } else if (s.type === "bot") {
+      statusHtml += `<span class="mini-pill">${S().botTag}</span>`;
+    }
+
+    const nameText = s.type === "empty" ? S().emptySeat : s.name;
+    card.innerHTML = `
+      <div class="seat-card-top"><span>${dirLabel} · ${teamBadge}</span><span>${statusHtml}</span></div>
+      <div class="seat-card-name">${nameText}</div>
+    `;
+
+    if (s.type === "empty") {
+      card.addEventListener("click", () => sendMsg({ type: "pick_seat", seat: sIdx }));
+    }
+
+    if (roomState.isHost && s.type !== "human") {
+      const actions = document.createElement("div");
+      actions.className = "seat-card-actions";
+      const botBtn = document.createElement("button");
+      botBtn.type = "button";
+      botBtn.className = "mini-pill";
+      botBtn.textContent = s.type === "empty" ? S().btnAddBot : S().btnRemoveBot;
+      botBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        sendMsg({ type: "toggle_bot", seat: sIdx });
+      });
+      actions.appendChild(botBtn);
+      card.appendChild(actions);
+    }
+
+    grid.appendChild(card);
+  }
+
+  el("btnFillBots").classList.toggle("hidden", !roomState.isHost);
+  el("btnStartGame").classList.toggle("hidden", !roomState.isHost);
+  el("waitingHostNote").classList.toggle("hidden", roomState.isHost);
+
+  // Settings active states
+  document.querySelectorAll("#segThrows .seg-btn").forEach((b) => {
+    b.classList.toggle("active", String(roomState.settings.allowThrows) === b.dataset.val);
+    b.disabled = !roomState.isHost;
+  });
+  document.querySelectorAll("#segSpeed .seg-btn").forEach((b) => {
+    b.classList.toggle("active", roomState.settings.dealSpeed === b.dataset.val);
+    b.disabled = !roomState.isHost;
+  });
+  document.querySelectorAll("#segDiff .seg-btn").forEach((b) => {
+    b.classList.toggle("active", roomState.settings.difficulty === b.dataset.val);
+    b.disabled = !roomState.isHost;
+  });
+}
+
+function visualToSeat(vIdx) {
+  return (roomState.mySeat + vIdx) % 4;
+}
+
+function renderGameTable() {
+  const m = roomState.match;
+  const h = m.hand;
+  if (!h) return;
+
+  // HUD
+  const lvl0 = LEVELS[m.teamLevels[0]];
+  const lvl1 = LEVELS[m.teamLevels[1]];
+  el("hudLevels").textContent = S().levelsLabel(lvl0, lvl1);
+
+  if (h.trumpSuit) {
+    const declSeat = h.declaration ? h.declaration.seat : null;
+    const who = declSeat != null ? roomState.seats[declSeat]?.name : "";
+    el("hudTrump").textContent = S().trumpLabel(h.levelRank, S().suitNames[h.trumpSuit] || h.trumpSuit, who);
+  } else {
+    el("hudTrump").textContent = S().trumpNone;
+  }
+  el("hudPoints").textContent = S().defPts(h.defenderPoints);
+
+  const trickPaused = roomState.timers.trickPauseRemainingMs > 0 && !!h.lastTrick;
+  const activePlays = trickPaused ? h.lastTrick.plays : h.currentTrick;
+
+  // Render 4 visual seats (0 = bottom/me, 1 = right, 2 = top/partner, 3 = left)
+  for (let v = 0; v < 4; v++) {
+    const sIdx = visualToSeat(v);
+    const seatInfo = roomState.seats[sIdx];
+    const dir = S().seatDirs[sIdx];
+    const isTurn = m.phase === "playing" && !trickPaused && h.currentTurn === sIdx;
+    const isDealer = h.dealer === sIdx;
+
+    const seatEl = el(`vseat${v}`);
+    seatEl.classList.toggle("turn-active", isTurn);
+    if (v === 0) {
+      el("southInfo").classList.toggle("turn-active", isTurn);
+      el("vsouthTableName").textContent = `${dir} · ${seatInfo.name}`;
+    }
+
+    const nameEl = el(`vname${v}`);
+    let nameHtml = `${dir} · ${seatInfo.name}`;
+    if (seatInfo.type === "human" && !seatInfo.connected) {
+      nameHtml += `<span class="offline-badge">${S().offlineTag}</span>`;
+    }
+    if (seatInfo.botTakeover) {
+      nameHtml += `<span class="takeover-badge">${S().takeoverTag}</span>`;
+    }
+    nameEl.innerHTML = nameHtml;
+
+    // Host quick Bot Takeover button right on disconnected seat
+    if (roomState.isHost && seatInfo.type === "human" && sIdx !== roomState.mySeat && (!seatInfo.connected || seatInfo.botTakeover)) {
+      const tb = document.createElement("button");
+      tb.type = "button";
+      tb.className = "takeover-btn";
+      tb.textContent = seatInfo.botTakeover ? S().btnCancelTakeover : S().btnTakeover;
+      tb.addEventListener("click", () => {
+        sendMsg({ type: "bot_takeover", seat: sIdx, enabled: !seatInfo.botTakeover });
+      });
+      nameEl.appendChild(tb);
+    }
+
+    el(`vdealer${v}`).classList.toggle("hidden", !isDealer);
+    el(`vdealer${v}`).textContent = S().dealerChip;
+    el(`vcnt${v}`).textContent = `${h.handCounts[sIdx]}${S().cardsUnit}`;
+
+    // Winner label
+    const winnerEl = el(`vwinner${v}`);
+    const isWinner = trickPaused && h.lastTrick.winnerSeat === sIdx;
+    winnerEl.classList.toggle("hidden", !isWinner);
+    winnerEl.textContent = S().wonTag;
+
+    // Seat declaration cards (during dealing / declare_wait)
+    const declSlot = el(`vdecl${v}`);
+    declSlot.innerHTML = "";
+    const isDeclSeat =
+      (m.phase === "dealing" || m.phase === "declare_wait") &&
+      h.declaration &&
+      h.declaration.seat === sIdx;
+    declSlot.classList.toggle("hidden", !isDeclSeat);
+    if (isDeclSeat) {
+      const box = document.createElement("div");
+      box.className = "declaration-cards";
+      for (const c of h.declaration.cards) {
+        box.appendChild(renderMiniCard(c, h.levelRank, h.trumpSuit));
+      }
+      declSlot.appendChild(box);
+    }
+
+    // Played trick cards
+    const slot = el(`vslot${v}`);
+    slot.innerHTML = "";
+    const entry = activePlays.find((p) => p.seat === sIdx);
+    if (entry) {
+      const cardsWrap = document.createElement("div");
+      cardsWrap.className = "played-cards";
+      for (const c of entry.cards) {
+        cardsWrap.appendChild(renderMiniCard(c, h.levelRank, h.trumpSuit));
+      }
+      slot.appendChild(cardsWrap);
+    }
+  }
+
+  // Status banner
+  const banner = el("statusBanner");
+  if (m.phase === "dealing") {
+    if (roomState.timers.declarePauseRemainingMs > 0) {
+      banner.textContent = S().statusDeclarePause(Math.ceil(roomState.timers.declarePauseRemainingMs / 1000));
+    } else {
+      banner.textContent = S().statusDealing(h.myHand.length);
+    }
+  } else if (m.phase === "declare_wait") {
+    banner.textContent = S().statusDeclareFinal(Math.max(1, Math.ceil(roomState.timers.declarePauseRemainingMs / 1000)));
+  } else if (m.phase === "bury") {
+    banner.textContent =
+      h.dealer === roomState.mySeat
+        ? S().statusBuryMe
+        : S().statusBuryOther(roomState.seats[h.dealer]?.name || "");
+  } else if (m.phase === "playing") {
+    if (trickPaused) {
+      const wName = roomState.seats[h.lastTrick.winnerSeat]?.name || "";
+      banner.textContent = S().statusTrickDone(
+        wName,
+        h.lastTrick.points,
+        Math.max(1, Math.ceil(roomState.timers.trickPauseRemainingMs / 1000))
+      );
+    } else if (h.currentTurn === roomState.mySeat) {
+      banner.textContent = S().statusYourTurn;
+    } else {
+      banner.textContent = S().statusOtherTurn(roomState.seats[h.currentTurn]?.name || "");
+    }
+  } else {
+    banner.textContent = m.phase === "match_over" ? S().matchOverTitle : S().handSummaryTitle;
+  }
+
+  // Always-on 亮主 button & declare bar during dealing/declare_wait
+  const inDecl = m.phase === "dealing" || m.phase === "declare_wait";
+  const availDecls = h.availableDeclarations || [];
+  const dealBtn = el("dealDeclareBtn");
+  const declBar = el("declareBar");
+  const showDeclPanel =
+    inDecl &&
+    availDecls.length > 0 &&
+    (roomState.timers.declarePauseRemainingMs > 0 &&
+      (roomState.timers.declarePauseBy === roomState.mySeat ||
+        (roomState.timers.declarePauseBy === -1 && !roomState.timers.declarePassed)));
+
+  dealBtn.classList.toggle("hidden", !inDecl || showDeclPanel);
+  dealBtn.textContent = S().btnDeclare;
+  dealBtn.classList.toggle("can-declare", availDecls.length > 0);
+
+  declBar.classList.toggle("hidden", !showDeclPanel);
+  if (showDeclPanel) {
+    declBar.innerHTML = "";
+    for (const opt of availDecls) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "act-btn act-declare";
+      b.dataset.suit = opt.suit;
+      b.dataset.strength = String(opt.strength);
+      b.textContent = `${S().btnDeclare} ${S().suitNames[opt.suit]} (${S().kindLabels[opt.kind]})`;
+      b.addEventListener("click", () => {
+        unlockAudio();
+        sendMsg({ type: "declare", suit: opt.suit, strength: opt.strength });
+      });
+      declBar.appendChild(b);
+    }
+    const passBtn = document.createElement("button");
+    passBtn.type = "button";
+    passBtn.className = "act-btn";
+    passBtn.id = "btnPassDeclare";
+    passBtn.textContent = S().btnPassDeclare;
+    passBtn.addEventListener("click", () => sendMsg({ type: "pass_declare" }));
+    declBar.appendChild(passBtn);
+  }
+
+  // Action buttons
+  renderActionButtons(trickPaused);
+  // Hand cards
+  renderPlayerHand(h);
+}
+
+function renderActionButtons(trickPaused) {
+  const wrap = el("actionButtons");
+  wrap.innerHTML = "";
+  const m = roomState.match;
+  const h = m.hand;
+
+  if (m.phase === "bury" && h.dealer === roomState.mySeat) {
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "act-btn";
+    clearBtn.textContent = S().btnClear;
+    clearBtn.disabled = selectedIds.size === 0;
+    clearBtn.addEventListener("click", () => {
+      selectedIds.clear();
+      renderGameTable();
+    });
+
+    const buryBtn = document.createElement("button");
+    buryBtn.type = "button";
+    buryBtn.className = "act-btn act-primary";
+    buryBtn.id = "btnBuryConfirm";
+    buryBtn.textContent = S().btnBury(selectedIds.size);
+    buryBtn.disabled = selectedIds.size !== 8;
+    buryBtn.addEventListener("click", () => {
+      unlockAudio();
+      sendMsg({ type: "bury", cardIds: Array.from(selectedIds) });
+    });
+
+    wrap.appendChild(clearBtn);
+    wrap.appendChild(buryBtn);
+    return;
+  }
+
+  if (m.phase === "playing" && trickPaused) {
+    const contBtn = document.createElement("button");
+    contBtn.type = "button";
+    contBtn.className = "act-btn act-primary";
+    contBtn.id = "btnContinueTrick";
+    contBtn.disabled = roomState.timers.trickContinued;
+    contBtn.textContent = roomState.timers.trickContinued
+      ? (lang === "zh" ? "等待其他玩家…" : "Waiting…")
+      : S().btnContinue;
+    contBtn.addEventListener("click", () => sendMsg({ type: "continue_trick" }));
+    wrap.appendChild(contBtn);
+    return;
+  }
+
+  if (m.phase === "playing" && !trickPaused && h.currentTurn === roomState.mySeat) {
+    const hintBtn = document.createElement("button");
+    hintBtn.type = "button";
+    hintBtn.className = "act-btn";
+    hintBtn.id = "btnHint";
+    hintBtn.textContent = S().btnHint;
+    hintBtn.addEventListener("click", () => {
+      selectedIds.clear();
+      if (h.currentTrick.length > 0) {
+        const suggested = buildLegalFollow(h.myHand, h.currentTrick[0].cards, h.levelRank, h.trumpSuit, false);
+        for (const c of suggested) selectedIds.add(c.id);
+      } else if (h.myHand.length > 0) {
+        const sorted = sortHand(h.myHand, h.levelRank, h.trumpSuit);
+        selectedIds.add(sorted[0].id);
+      }
+      renderGameTable();
+    });
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "act-btn";
+    clearBtn.textContent = S().btnClear;
+    clearBtn.disabled = selectedIds.size === 0;
+    clearBtn.addEventListener("click", () => {
+      selectedIds.clear();
+      renderGameTable();
+    });
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "act-btn act-primary";
+    playBtn.id = "btnPlayCards";
+    playBtn.textContent = S().btnPlay;
+    playBtn.disabled = selectedIds.size === 0;
+    playBtn.addEventListener("click", () => {
+      unlockAudio();
+      sendMsg({ type: "play", cardIds: Array.from(selectedIds) });
+    });
+
+    wrap.appendChild(hintBtn);
+    wrap.appendChild(clearBtn);
+    wrap.appendChild(playBtn);
+    return;
+  }
+
+  if (m.phase === "hand_summary" || m.phase === "match_over") {
+    const sumBtn = document.createElement("button");
+    sumBtn.type = "button";
+    sumBtn.className = "act-btn act-primary";
+    sumBtn.textContent = m.phase === "match_over" ? S().btnNewMatch : S().btnNextHand;
+    sumBtn.addEventListener("click", () => sendMsg({ type: "next_hand" }));
+    wrap.appendChild(sumBtn);
+  }
+}
+
+function renderPlayerHand(h) {
+  const container = el("handRows");
+  container.innerHTML = "";
+  const sorted = sortHand(h.myHand || [], h.levelRank, h.trumpSuit);
+  if (sorted.length === 0) return;
+
+  const splitAt = sorted.length > 13 ? Math.ceil(sorted.length / 2) : sorted.length;
+  const rows = splitAt < sorted.length ? [sorted.slice(0, splitAt), sorted.slice(splitAt)] : [sorted];
+
+  for (const rowCards of rows) {
+    const row = document.createElement("div");
+    row.className = "hand-row";
+    for (const c of rowCards) {
+      row.appendChild(renderHandCard(c, h.levelRank, h.trumpSuit, selectedIds.has(c.id)));
+    }
+    container.appendChild(row);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Modals
+// ---------------------------------------------------------------------------
+
+function openModal(title, htmlOrNode) {
+  el("modalTitle").textContent = title;
+  const body = el("modalBody");
+  body.innerHTML = "";
+  if (typeof htmlOrNode === "string") body.innerHTML = htmlOrNode;
+  else body.appendChild(htmlOrNode);
+  el("modalBackdrop").classList.remove("hidden");
+}
+
+function closeModal() {
+  el("modalBackdrop").classList.add("hidden");
+}
+
+function openRoomModal() {
+  if (!roomState) return;
+  const wrap = document.createElement("div");
+  const url = inviteUrl(roomState.code);
+  wrap.innerHTML = `
+    <div class="lobby-code-box" style="margin-bottom:12px;">
+      <div>
+        <div class="field-label">${S().lblRoomCode}</div>
+        <div class="lobby-code-big">${roomState.code}</div>
+      </div>
+      <div class="qr-wrap">${renderQrSvg(url)}</div>
+    </div>
+    <div class="share-actions" style="margin-bottom:14px;">
+      <button type="button" class="btn btn-secondary" id="modalCopyBtn">${S().btnCopyLink}</button>
+    </div>
+    <div id="modalSeatList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;"></div>
+    <div style="display:flex;gap:8px;">
+      ${roomState.isHost && roomState.status === "playing" ? `<button type="button" class="btn btn-secondary" id="modalBackLobby" style="flex:1;">${S().btnBackLobby}</button>` : ""}
+      <button type="button" class="btn btn-secondary" id="modalLeaveBtn" style="flex:1;">${S().btnLeave}</button>
+    </div>
+  `;
+  openModal(S().roomModalTitle, wrap);
+
+  const list = el("modalSeatList");
+  for (const s of roomState.seats) {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.07);font-size:13px;";
+    const statusText = s.type === "bot" ? S().botTag : s.connected ? S().connected : S().offlineTag;
+    row.innerHTML = `<span>${S().seatDirs[s.seat]} · ${s.name || S().emptySeat} (${statusText})</span>`;
+    if (roomState.isHost && s.type === "human" && s.seat !== roomState.mySeat) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-pill";
+      btn.textContent = s.botTakeover ? S().btnCancelTakeover : S().btnTakeover;
+      btn.addEventListener("click", () => {
+        sendMsg({ type: "bot_takeover", seat: s.seat, enabled: !s.botTakeover });
+        closeModal();
+      });
+      row.appendChild(btn);
+    }
+    list.appendChild(row);
+  }
+
+  el("modalCopyBtn").addEventListener("click", () => copyInviteLink());
+  el("modalLeaveBtn").addEventListener("click", leaveRoom);
+  const backBtn = el("modalBackLobby");
+  if (backBtn) {
+    backBtn.addEventListener("click", () => {
+      sendMsg({ type: "return_lobby" });
+      closeModal();
+    });
+  }
+}
+
+function openSettingsModal() {
+  if (!roomState) return;
+  const wrap = document.createElement("div");
+  wrap.innerHTML = `
+    <div class="lobby-setting-row">
+      <span class="field-label">${S().lblThrows}</span>
+      <div class="seg-group" id="mSegThrows">
+        <button type="button" class="seg-btn ${roomState.settings.allowThrows ? "active" : ""}" data-val="true">${S().throwsOn}</button>
+        <button type="button" class="seg-btn ${!roomState.settings.allowThrows ? "active" : ""}" data-val="false">${S().throwsOff}</button>
+      </div>
+    </div>
+    <div class="lobby-setting-row">
+      <span class="field-label">${S().lblDealSpeed}</span>
+      <div class="seg-group" id="mSegSpeed">
+        <button type="button" class="seg-btn ${roomState.settings.dealSpeed === "slow" ? "active" : ""}" data-val="slow">${S().speedSlow}</button>
+        <button type="button" class="seg-btn ${roomState.settings.dealSpeed === "medium" ? "active" : ""}" data-val="medium">${S().speedMedium}</button>
+        <button type="button" class="seg-btn ${roomState.settings.dealSpeed === "fast" ? "active" : ""}" data-val="fast">${S().speedFast}</button>
+      </div>
+    </div>
+    <p class="small-note" style="margin-top:10px;">${roomState.isHost ? "" : (lang === "zh" ? "仅房主可修改房间规则" : "Only the host can change room settings")}</p>
+  `;
+  openModal(S().settingsModalTitle, wrap);
+  wrap.querySelectorAll("#mSegThrows .seg-btn").forEach((b) => {
+    b.disabled = !roomState.isHost;
+    b.addEventListener("click", () => {
+      sendMsg({ type: "update_settings", settings: { allowThrows: b.dataset.val === "true" } });
+      closeModal();
+    });
+  });
+  wrap.querySelectorAll("#mSegSpeed .seg-btn").forEach((b) => {
+    b.disabled = !roomState.isHost;
+    b.addEventListener("click", () => {
+      sendMsg({ type: "update_settings", settings: { dealSpeed: b.dataset.val } });
+      closeModal();
+    });
+  });
+}
+
+function openHandSummaryModal() {
+  const m = roomState?.match;
+  const o = m?.hand?.outcome;
+  if (!o) return;
+  const wrap = document.createElement("div");
+  const winnerText =
+    o.winningTeam === 0
+      ? (lang === "zh" ? "南北队获胜" : "South/North won")
+      : (lang === "zh" ? "东西队获胜" : "East/West won");
+  const lvlText = S().levelsLabel(LEVELS[o.newLevels[0]], LEVELS[o.newLevels[1]]);
+
+  wrap.innerHTML = `
+    <div style="text-align:center;margin-bottom:12px;">
+      <div style="font-size:20px;font-weight:800;color:var(--gold);">${winnerText}${o.levelsGained > 0 ? ` (+${o.levelsGained}${lang === "zh" ? "级" : " lvl"})` : ""}</div>
+      <div style="font-size:13px;color:rgba(255,255,255,0.8);margin-top:4px;">${lvlText}</div>
+    </div>
+    <div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:10px;font-size:13px;display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">
+      <div>${lang === "zh" ? "闲家牌面得分" : "Defender trick points"}: <strong>${o.defenderTrickPoints}</strong></div>
+      <div>${lang === "zh" ? "扣底分 × 倍数" : "Kitty bonus"}: <strong>${o.kittyRawPoints} × ${o.kittyMultiplier} = ${o.kittyBonusPoints}</strong></div>
+      <div>${lang === "zh" ? "闲家总得分" : "Total defender points"}: <strong>${o.totalDefenderPoints}</strong></div>
+    </div>
+    <div id="summaryKitty" class="played-cards" style="justify-content:center;margin-bottom:14px;"></div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn btn-primary full-btn" id="btnModalNextHand">${m.phase === "match_over" ? S().btnNewMatch : S().btnNextHand}</button>
+    </div>
+  `;
+  openModal(m.phase === "match_over" ? S().matchOverTitle : S().handSummaryTitle, wrap);
+
+  const kWrap = el("summaryKitty");
+  if (m.hand.kitty) {
+    for (const c of m.hand.kitty) {
+      kWrap.appendChild(renderMiniCard(c, m.hand.levelRank, m.hand.trumpSuit));
+    }
+  }
+  el("btnModalNextHand").addEventListener("click", () => {
+    sendMsg({ type: "next_hand" });
+    closeModal();
+  });
+}
+
+async function copyInviteLink() {
+  if (!roomState) return;
+  const url = inviteUrl(roomState.code);
+  try {
+    await navigator.clipboard.writeText(url);
+    showDeclToast(S().copied);
+    el("btnCopyLink").textContent = S().copied;
+    setTimeout(() => (el("btnCopyLink").textContent = S().btnCopyLink), 1800);
+  } catch {
+    prompt(S().btnCopyLink, url);
+  }
+}
+
+async function shareRoom() {
+  if (!roomState) return;
+  const url = inviteUrl(roomState.code);
+  if (navigator.share) {
+    try {
+      await navigator.share({
+        title: S().entryTitle,
+        text: lang === "zh" ? `来打升级！房间号：${roomState.code}` : `Join my Sheng Ji room: ${roomState.code}`,
+        url,
+      });
+      return;
+    } catch {}
+  }
+  copyInviteLink();
+}
+
+// ---------------------------------------------------------------------------
+// Init & Event Wiring
+// ---------------------------------------------------------------------------
+
+function init() {
+  const savedNick = localStorage.getItem(STORAGE_NICK);
+  if (savedNick) el("nicknameInput").value = savedNick;
+
+  el("btnCreateRoom").addEventListener("click", createRoom);
+  el("btnJoinRoom").addEventListener("click", () => joinRoomByCode(el("roomCodeInput").value));
+  el("roomCodeInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") joinRoomByCode(el("roomCodeInput").value);
+  });
+
+  el("btnCopyLink").addEventListener("click", copyInviteLink);
+  el("btnShareRoom").addEventListener("click", shareRoom);
+  el("btnFillBots").addEventListener("click", () => sendMsg({ type: "fill_bots" }));
+  el("btnStartGame").addEventListener("click", () => {
+    unlockAudio();
+    sendMsg({ type: "start_game" });
+  });
+  el("btnLeaveLobby").addEventListener("click", leaveRoom);
+  el("roomChip").addEventListener("click", openRoomModal);
+
+  document.querySelectorAll("#segThrows .seg-btn").forEach((b) => {
+    b.addEventListener("click", () =>
+      sendMsg({ type: "update_settings", settings: { allowThrows: b.dataset.val === "true" } })
+    );
+  });
+  document.querySelectorAll("#segSpeed .seg-btn").forEach((b) => {
+    b.addEventListener("click", () =>
+      sendMsg({ type: "update_settings", settings: { dealSpeed: b.dataset.val } })
+    );
+  });
+  document.querySelectorAll("#segDiff .seg-btn").forEach((b) => {
+    b.addEventListener("click", () =>
+      sendMsg({ type: "update_settings", settings: { difficulty: b.dataset.val } })
+    );
+  });
+
+  el("dealDeclareBtn").addEventListener("click", () => {
+    unlockAudio();
+    sendMsg({ type: "pause_declare" });
+  });
+
+  el("btnLang").addEventListener("click", () => {
+    lang = lang === "zh" ? "en" : "zh";
+    localStorage.setItem(STORAGE_LANG, lang);
+    renderAll();
+  });
+
+  el("btnSound").addEventListener("click", () => {
+    soundEnabled = !soundEnabled;
+    localStorage.setItem(STORAGE_SOUND, String(soundEnabled));
+    renderStaticTexts();
+  });
+
+  el("btnRules").addEventListener("click", () => openModal(S().rulesModalTitle, S().rulesHtml));
+  el("btnSettings").addEventListener("click", openSettingsModal);
+  el("modalClose").addEventListener("click", closeModal);
+  el("modalBackdrop").addEventListener("click", (e) => {
+    if (e.target === el("modalBackdrop")) closeModal();
+  });
+
+  // Smooth local countdown tick for declare/trick timers
+  countdownInterval = setInterval(() => {
+    if (!roomState || roomState.status !== "playing") return;
+    let changed = false;
+    if (roomState.timers.declarePauseRemainingMs > 0) {
+      roomState.timers.declarePauseRemainingMs = Math.max(0, roomState.timers.declarePauseRemainingMs - 500);
+      changed = true;
+    }
+    if (roomState.timers.trickPauseRemainingMs > 0) {
+      roomState.timers.trickPauseRemainingMs = Math.max(0, roomState.timers.trickPauseRemainingMs - 500);
+      changed = true;
+    }
+    if (changed) renderGameTable();
+  }, 500);
+
+  // Check ?room=ABCD query param
+  const params = new URLSearchParams(window.location.search);
+  const urlRoom = params.get("room");
+  if (urlRoom) {
+    const clean = urlRoom.trim().toUpperCase();
+    el("roomCodeInput").value = clean;
+    const savedToken = getRoomToken(clean);
+    if (savedToken) {
+      // Auto-rejoin existing seat!
+      enterRoom(clean, savedToken);
+    }
+  }
+
+  renderAll();
+}
+
+init();

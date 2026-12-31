@@ -1,0 +1,335 @@
+// Cloudflare Durable Object (SQLite-backed) with WebSocket Hibernation API.
+import { DurableObject } from "cloudflare:workers";
+import {
+  createRoomState,
+  joinRoom,
+  markConnected,
+  markDisconnected,
+  pickSeat,
+  toggleSeatBot,
+  fillEmptyWithBots,
+  updateSettings,
+  setBotTakeover,
+  startGame,
+  startNextHand,
+  returnToLobby,
+  handlePauseDeclare,
+  handleDeclare,
+  handlePassDeclare,
+  handleBury,
+  handlePlay,
+  handleContinueTrick,
+  tickRoom,
+  getNextAlarmAt,
+  sanitizeStateForSeat,
+  findSeatByToken,
+} from "./roomLogic.js";
+
+const MAX_MSG_BYTES = 8192;
+const RATE_WINDOW_MS = 10_000;
+const MAX_MSGS_PER_WINDOW = 40;
+
+export class ShengjiRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.room = null;
+    this.rateBuckets = new Map();
+
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS room_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          state_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        )
+      `);
+      this.ctx.setWebSocketAutoResponse(
+        new WebSocketRequestResponsePair("ping", "pong")
+      );
+      const rows = this.ctx.storage.sql
+        .exec("SELECT state_json FROM room_state WHERE id = 1")
+        .toArray();
+      if (rows.length > 0) {
+        try {
+          this.room = JSON.parse(rows[0].state_json);
+        } catch {
+          this.room = null;
+        }
+      }
+    });
+  }
+
+  saveRoom() {
+    if (!this.room) return;
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "INSERT INTO room_state (id, state_json, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at",
+      JSON.stringify(this.room),
+      now
+    );
+  }
+
+  async scheduleAlarm() {
+    if (!this.room) return;
+    const nextAt = getNextAlarmAt(this.room);
+    await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, nextAt));
+  }
+
+  broadcastState() {
+    if (!this.room) return;
+    const now = Date.now();
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment();
+      if (!att || !att.token) continue;
+      const seat = findSeatByToken(this.room, att.token);
+      if (seat === -1) continue;
+      try {
+        ws.send(JSON.stringify(sanitizeStateForSeat(this.room, seat, now)));
+      } catch {
+        // Ignore broken sockets; webSocketClose will clean up
+      }
+    }
+  }
+
+  sendJson(ws, payload) {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Ignore
+    }
+  }
+
+  checkRateLimit(token) {
+    const now = Date.now();
+    let bucket = this.rateBuckets.get(token);
+    if (!bucket || now - bucket.start > RATE_WINDOW_MS) {
+      bucket = { start: now, count: 0 };
+      this.rateBuckets.set(token, bucket);
+    }
+    bucket.count += 1;
+    return bucket.count <= MAX_MSGS_PER_WINDOW;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    // 1. Create room
+    if (request.method === "POST" && url.pathname.endsWith("/create")) {
+      const body = await request.json().catch(() => ({}));
+      const code = String(body.code || "").toUpperCase();
+      if (this.room) {
+        return Response.json({ ok: false, error: "room_exists" }, { status: 409 });
+      }
+      const hostToken = crypto.randomUUID();
+      this.room = createRoomState(code, body.name || "房主", hostToken, Date.now());
+      this.saveRoom();
+      await this.scheduleAlarm();
+      return Response.json({ ok: true, code, seat: 0, token: hostToken });
+    }
+
+    // 2. Room info (lightweight check before join)
+    if (request.method === "GET" && url.pathname.endsWith("/info")) {
+      if (!this.room) {
+        return Response.json({ ok: false, error: "room_not_found" }, { status: 404 });
+      }
+      return Response.json({
+        ok: true,
+        code: this.room.code,
+        status: this.room.status,
+        seats: this.room.seats.map((s) => ({
+          seat: s.seat,
+          type: s.type,
+          name: s.name,
+          connected: s.connected,
+        })),
+      });
+    }
+
+    // 3. Join room (HTTP, returns player token)
+    if (request.method === "POST" && url.pathname.endsWith("/join")) {
+      if (!this.room) {
+        return Response.json({ ok: false, error: "room_not_found" }, { status: 404 });
+      }
+      const body = await request.json().catch(() => ({}));
+      const token =
+        typeof body.token === "string" && body.token.length >= 8
+          ? body.token
+          : crypto.randomUUID();
+      const res = joinRoom(this.room, body.name, token, body.seat ?? null, Date.now());
+      if (!res.ok) {
+        return Response.json(res, { status: 400 });
+      }
+      this.saveRoom();
+      await this.scheduleAlarm();
+      this.broadcastState();
+      return Response.json(res);
+    }
+
+    // 4. WebSocket upgrade (Hibernation API)
+    if (url.pathname.endsWith("/ws")) {
+      if (!this.room) {
+        return new Response("Room not found", { status: 404 });
+      }
+      if (request.headers.get("Upgrade") !== "websocket") {
+        return new Response("Expected WebSocket", { status: 426 });
+      }
+      const token = url.searchParams.get("token") || "";
+      const seat = markConnected(this.room, token, Date.now());
+      if (seat === -1) {
+        return new Response("Unauthorized player token", { status: 403 });
+      }
+
+      // Close any previous socket for the same token to avoid duplicates
+      for (const existingWs of this.ctx.getWebSockets(token)) {
+        try {
+          existingWs.close(1000, "replaced");
+        } catch {}
+      }
+
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.ctx.acceptWebSocket(server, [token]);
+      server.serializeAttachment({ token, seat });
+
+      this.saveRoom();
+      await this.scheduleAlarm();
+      this.broadcastState();
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return new Response("Not found", { status: 404 });
+  }
+
+  async webSocketMessage(ws, message) {
+    if (!this.room) {
+      ws.close(1000, "room_expired");
+      return;
+    }
+    const att = ws.deserializeAttachment();
+    if (!att || !att.token) return;
+    if (typeof message !== "string" || message.length > MAX_MSG_BYTES) {
+      this.sendJson(ws, { type: "error", error: "message_too_large" });
+      return;
+    }
+    if (!this.checkRateLimit(att.token)) {
+      this.sendJson(ws, { type: "error", error: "rate_limited" });
+      return;
+    }
+
+    let msg;
+    try {
+      msg = JSON.parse(message);
+    } catch {
+      return;
+    }
+
+    const now = Date.now();
+    let res = { ok: true };
+
+    switch (msg.type) {
+      case "pick_seat":
+        res = pickSeat(this.room, att.token, msg.seat, now);
+        break;
+      case "toggle_bot":
+        res = toggleSeatBot(this.room, att.token, msg.seat, now);
+        break;
+      case "fill_bots":
+        res = fillEmptyWithBots(this.room, att.token, now);
+        break;
+      case "update_settings":
+        res = updateSettings(this.room, att.token, msg.settings || {}, now);
+        break;
+      case "bot_takeover":
+        res = setBotTakeover(this.room, att.token, msg.seat, msg.enabled, now);
+        break;
+      case "start_game":
+        res = startGame(this.room, att.token, now);
+        break;
+      case "next_hand":
+        res = startNextHand(this.room, att.token, now);
+        break;
+      case "return_lobby":
+        res = returnToLobby(this.room, att.token, now);
+        break;
+      case "pause_declare":
+        res = handlePauseDeclare(this.room, att.token, now);
+        if (res.ok && !res.hasOptions) {
+          this.sendJson(ws, { type: "notice", key: "no_decl_yet" });
+          return;
+        }
+        break;
+      case "declare":
+        res = handleDeclare(this.room, att.token, msg.suit, msg.strength, now);
+        break;
+      case "pass_declare":
+        res = handlePassDeclare(this.room, att.token, now);
+        break;
+      case "bury":
+        res = handleBury(this.room, att.token, msg.cardIds, now);
+        break;
+      case "play":
+        res = handlePlay(this.room, att.token, msg.cardIds, now);
+        break;
+      case "continue_trick":
+        res = handleContinueTrick(this.room, att.token, now);
+        break;
+      default:
+        res = { ok: false, error: "unknown_action" };
+    }
+
+    if (!res.ok) {
+      this.sendJson(ws, {
+        type: "error",
+        error: res.error,
+        reasonParams: res.reasonParams || null,
+      });
+      return;
+    }
+
+    this.saveRoom();
+    await this.scheduleAlarm();
+    this.broadcastState();
+  }
+
+  async webSocketClose(ws, code, reason) {
+    if (!this.room) return;
+    const att = ws.deserializeAttachment();
+    if (!att || !att.token) return;
+    // Only mark disconnected if no other active socket exists for this token
+    const remaining = this.ctx.getWebSockets(att.token).filter((s) => s !== ws);
+    if (remaining.length === 0) {
+      const seat = findSeatByToken(this.room, att.token);
+      if (seat !== -1) {
+        markDisconnected(this.room, seat, Date.now());
+        this.saveRoom();
+        this.broadcastState();
+      }
+    }
+  }
+
+  async webSocketError(ws) {
+    await this.webSocketClose(ws, 1011, "error");
+  }
+
+  async alarm() {
+    if (!this.room) return;
+    const now = Date.now();
+    const { changed, expired } = tickRoom(this.room, now);
+    if (expired) {
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.close(1000, "room_expired");
+        } catch {}
+      }
+      this.room = null;
+      this.ctx.storage.sql.exec("DELETE FROM room_state");
+      return;
+    }
+    if (changed) {
+      this.saveRoom();
+      this.broadcastState();
+    }
+    await this.scheduleAlarm();
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shengji-online-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-31",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SHENGJI_ROOMS",
+        "class_name": "ShengjiRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ShengjiRoom"]
+    }
+  ]
+}

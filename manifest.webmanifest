@@ -1,0 +1,9 @@
+{
+  "name": "升级联机版 · Sheng Ji Online",
+  "short_name": "升级联机",
+  "description": "4-player real-time online Chinese Sheng Ji (升级 / Tractor) card game — Judy Builds Apps",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0d4a2d",
+  "theme_color": "#0d4a2d"
+}

@@ -1,0 +1,842 @@
+// Pure authoritative room state machine for Sheng Ji Online (升级联机版).
+// Shared by the Cloudflare Durable Object and Node unit tests.
+
+import {
+  createMatchState,
+  startNewHand,
+  dealOneCard,
+  getAvailableDeclarations,
+  applyDeclaration,
+  finalizeDeclarationAndGiveKitty,
+  applyKittyBurial,
+  executePlay,
+} from "../../src/engine/index.js";
+import {
+  chooseDeclaration,
+  chooseKittyBurial,
+  choosePlay,
+} from "../../src/ai/index.js";
+
+export const SEAT_BOT_NAMES = [
+  "电脑·南",
+  "电脑·东",
+  "电脑·北",
+  "电脑·西",
+];
+
+export const DEAL_ROUND_DELAYS = {
+  slow: 900,
+  medium: 500,
+  fast: 200,
+};
+
+export const ROOM_IDLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const DECLARE_AUTO_PAUSE_MS = 5500;
+export const DECLARE_MANUAL_PAUSE_MS = 8000;
+export const DECLARE_FINAL_WAIT_MS = 6500;
+export const TRICK_PAUSE_MS = 4500;
+export const BOT_ACTION_DELAY_MS = 550;
+
+export function createRoomState(code, hostName, hostToken, now = Date.now()) {
+  const cleanName = sanitizeName(hostName) || "房主";
+  const seats = [0, 1, 2, 3].map((seat) => ({
+    seat,
+    type: "empty",
+    name: "",
+    token: null,
+    connected: false,
+    disconnectedAt: null,
+    botTakeover: false,
+  }));
+  seats[0] = {
+    seat: 0,
+    type: "human",
+    name: cleanName,
+    token: hostToken,
+    connected: false,
+    disconnectedAt: null,
+    botTakeover: false,
+  };
+
+  return {
+    code,
+    createdAt: now,
+    lastActivityAt: now,
+    hostToken,
+    status: "lobby", // lobby | playing
+    settings: {
+      allowThrows: true,
+      dealSpeed: "medium",
+      difficulty: "normal",
+    },
+    seats,
+    match: null,
+    timers: {
+      nextDealAt: null,
+      declarePauseUntil: null,
+      declarePauseBy: null,
+      declarePassedSeats: [],
+      trickPauseUntil: null,
+      trickContinueSeats: [],
+      botActionAt: null,
+    },
+    eventSeq: 0,
+    lastEvent: null,
+  };
+}
+
+export function sanitizeName(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n\t]/g, " ").trim().slice(0, 16);
+}
+
+export function findSeatByToken(room, token) {
+  if (!token) return -1;
+  return room.seats.findIndex((s) => s.type === "human" && s.token === token);
+}
+
+export function isBotControlled(room, seat) {
+  const s = room.seats[seat];
+  if (!s) return false;
+  return s.type === "bot" || (s.type === "human" && s.botTakeover);
+}
+
+function emitEvent(room, evt) {
+  room.eventSeq = (room.eventSeq || 0) + 1;
+  room.lastEvent = { seq: room.eventSeq, ...evt };
+}
+
+function declKey(o) {
+  return `${o.suit}:${o.strength}`;
+}
+
+export function joinRoom(room, name, token, preferredSeat = null, now = Date.now()) {
+  room.lastActivityAt = now;
+  const cleanName = sanitizeName(name);
+
+  // Existing player reconnecting
+  const existing = findSeatByToken(room, token);
+  if (existing !== -1) {
+    const s = room.seats[existing];
+    if (cleanName) s.name = cleanName;
+    s.connected = true;
+    s.disconnectedAt = null;
+    s.botTakeover = false;
+    emitEvent(room, { type: "player_reconnected", seat: existing, name: s.name });
+    return { ok: true, seat: existing, token: s.token, reconnected: true };
+  }
+
+  if (room.status !== "lobby") {
+    return { ok: false, error: "game_already_started" };
+  }
+
+  let target = -1;
+  if (
+    Number.isInteger(preferredSeat) &&
+    preferredSeat >= 0 &&
+    preferredSeat < 4 &&
+    room.seats[preferredSeat].type === "empty"
+  ) {
+    target = preferredSeat;
+  } else {
+    target = room.seats.findIndex((s) => s.type === "empty");
+  }
+  if (target === -1) {
+    return { ok: false, error: "room_full" };
+  }
+
+  const assignedName = cleanName || `玩家${target + 1}`;
+  room.seats[target] = {
+    seat: target,
+    type: "human",
+    name: assignedName,
+    token,
+    connected: true,
+    disconnectedAt: null,
+    botTakeover: false,
+  };
+  emitEvent(room, { type: "player_joined", seat: target, name: assignedName });
+  return { ok: true, seat: target, token, reconnected: false };
+}
+
+export function markConnected(room, token, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return -1;
+  room.lastActivityAt = now;
+  const s = room.seats[seat];
+  const wasDisconnected = !s.connected && s.disconnectedAt != null;
+  s.connected = true;
+  s.disconnectedAt = null;
+  s.botTakeover = false;
+  if (wasDisconnected) {
+    emitEvent(room, { type: "player_reconnected", seat, name: s.name });
+  }
+  return seat;
+}
+
+export function markDisconnected(room, seat, now = Date.now()) {
+  if (seat < 0 || seat > 3) return;
+  const s = room.seats[seat];
+  if (!s || s.type !== "human") return;
+  s.connected = false;
+  s.disconnectedAt = now;
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "player_disconnected", seat, name: s.name });
+}
+
+export function pickSeat(room, token, targetSeat, now = Date.now()) {
+  if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
+  const fromSeat = findSeatByToken(room, token);
+  if (fromSeat === -1) return { ok: false, error: "not_in_room" };
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+    return { ok: false, error: "invalid_seat" };
+  }
+  if (fromSeat === targetSeat) return { ok: true, seat: fromSeat };
+  const dest = room.seats[targetSeat];
+  if (dest.type !== "empty") return { ok: false, error: "seat_taken" };
+
+  const player = room.seats[fromSeat];
+  room.seats[targetSeat] = { ...player, seat: targetSeat };
+  room.seats[fromSeat] = {
+    seat: fromSeat,
+    type: "empty",
+    name: "",
+    token: null,
+    connected: false,
+    disconnectedAt: null,
+    botTakeover: false,
+  };
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "seat_changed", fromSeat, toSeat: targetSeat, name: player.name });
+  return { ok: true, seat: targetSeat };
+}
+
+export function toggleSeatBot(room, token, targetSeat, now = Date.now()) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+    return { ok: false, error: "invalid_seat" };
+  }
+  const s = room.seats[targetSeat];
+  if (s.type === "human") return { ok: false, error: "seat_has_human" };
+  if (s.type === "empty") {
+    room.seats[targetSeat] = {
+      seat: targetSeat,
+      type: "bot",
+      name: SEAT_BOT_NAMES[targetSeat],
+      token: null,
+      connected: true,
+      disconnectedAt: null,
+      botTakeover: false,
+    };
+  } else {
+    room.seats[targetSeat] = {
+      seat: targetSeat,
+      type: "empty",
+      name: "",
+      token: null,
+      connected: false,
+      disconnectedAt: null,
+      botTakeover: false,
+    };
+  }
+  room.lastActivityAt = now;
+  return { ok: true };
+}
+
+export function fillEmptyWithBots(room, token, now = Date.now()) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  if (room.status !== "lobby") return { ok: false, error: "wrong_phase" };
+  for (let i = 0; i < 4; i++) {
+    if (room.seats[i].type === "empty") {
+      room.seats[i] = {
+        seat: i,
+        type: "bot",
+        name: SEAT_BOT_NAMES[i],
+        token: null,
+        connected: true,
+        disconnectedAt: null,
+        botTakeover: false,
+      };
+    }
+  }
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "bots_filled" });
+  return { ok: true };
+}
+
+export function updateSettings(room, token, patch, now = Date.now()) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  if (typeof patch.allowThrows === "boolean") {
+    room.settings.allowThrows = patch.allowThrows;
+    if (room.match) room.match.settings.allowThrows = patch.allowThrows;
+  }
+  if (["slow", "medium", "fast"].includes(patch.dealSpeed)) {
+    room.settings.dealSpeed = patch.dealSpeed;
+    if (room.match) room.match.settings.dealSpeed = patch.dealSpeed;
+  }
+  if (["easy", "normal", "hard"].includes(patch.difficulty)) {
+    room.settings.difficulty = patch.difficulty;
+    if (room.match) room.match.settings.difficulty = patch.difficulty;
+  }
+  room.lastActivityAt = now;
+  return { ok: true };
+}
+
+export function setBotTakeover(room, token, targetSeat, enabled, now = Date.now()) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) {
+    return { ok: false, error: "invalid_seat" };
+  }
+  const s = room.seats[targetSeat];
+  if (s.type !== "human") return { ok: false, error: "not_human" };
+  if (s.token === room.hostToken) return { ok: false, error: "cannot_takeover_host" };
+  s.botTakeover = !!enabled;
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "bot_takeover", seat: targetSeat, enabled: s.botTakeover, name: s.name });
+  scheduleIfBotTurn(room, now);
+  return { ok: true };
+}
+
+export function startGame(room, token, now = Date.now(), rng = Math.random) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  // Auto-fill any empty seats with bots so 1-3 humans can start immediately
+  for (let i = 0; i < 4; i++) {
+    if (room.seats[i].type === "empty") {
+      room.seats[i] = {
+        seat: i,
+        type: "bot",
+        name: SEAT_BOT_NAMES[i],
+        token: null,
+        connected: true,
+        disconnectedAt: null,
+        botTakeover: false,
+      };
+    }
+  }
+  room.status = "playing";
+  room.match = createMatchState({
+    difficulty: room.settings.difficulty,
+    dealSpeed: room.settings.dealSpeed,
+    allowThrows: room.settings.allowThrows,
+  });
+  beginHand(room, now, rng);
+  return { ok: true };
+}
+
+export function startNextHand(room, token, now = Date.now(), rng = Math.random) {
+  if (!room.match) return { ok: false, error: "no_match" };
+  if (room.match.phase !== "hand_summary" && room.match.phase !== "match_over") {
+    return { ok: false, error: "wrong_phase" };
+  }
+  if (findSeatByToken(room, token) === -1) return { ok: false, error: "not_in_room" };
+  if (room.match.phase === "match_over") {
+    room.match = createMatchState({
+      difficulty: room.settings.difficulty,
+      dealSpeed: room.settings.dealSpeed,
+      allowThrows: room.settings.allowThrows,
+    });
+  }
+  beginHand(room, now, rng);
+  return { ok: true };
+}
+
+export function returnToLobby(room, token, now = Date.now()) {
+  if (token !== room.hostToken) return { ok: false, error: "host_only" };
+  room.status = "lobby";
+  room.match = null;
+  resetTimers(room);
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "returned_to_lobby" });
+  return { ok: true };
+}
+
+function resetTimers(room) {
+  room.timers = {
+    nextDealAt: null,
+    declarePauseUntil: null,
+    declarePauseBy: null,
+    declarePassedSeats: [],
+    trickPauseUntil: null,
+    trickContinueSeats: [],
+    botActionAt: null,
+  };
+}
+
+function beginHand(room, now, rng) {
+  room.match = startNewHand(room.match, rng);
+  room.match.hand.seenDeclKeys = [[], [], [], []];
+  resetTimers(room);
+  room.timers.nextDealAt = now + 300;
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "hand_started", roundNumber: room.match.roundNumber });
+}
+
+export function handlePauseDeclare(room, token, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  if (!room.match || (room.match.phase !== "dealing" && room.match.phase !== "declare_wait")) {
+    return { ok: false, error: "wrong_phase" };
+  }
+  const h = room.match.hand;
+  const options = getAvailableDeclarations(h.hands[seat], h.levelRank, h.declaration, seat);
+  room.lastActivityAt = now;
+  if (options.length === 0) {
+    return { ok: true, hasOptions: false };
+  }
+  room.timers.declarePauseUntil = now + DECLARE_MANUAL_PAUSE_MS;
+  room.timers.declarePauseBy = seat;
+  room.timers.nextDealAt = null;
+  return { ok: true, hasOptions: true, options };
+}
+
+export function handleDeclare(room, token, suit, strength, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  if (!room.match || (room.match.phase !== "dealing" && room.match.phase !== "declare_wait")) {
+    return { ok: false, error: "wrong_phase" };
+  }
+  const res = applyDeclaration(room.match, { seat, suit, strength });
+  if (!res.ok) return { ok: false, error: res.reason };
+
+  room.lastActivityAt = now;
+  emitEvent(room, {
+    type: "declaration",
+    seat,
+    name: room.seats[seat].name,
+    declaration: res.declaration,
+  });
+
+  if (room.match.phase === "dealing") {
+    room.timers.declarePauseUntil = null;
+    room.timers.declarePauseBy = null;
+    room.timers.nextDealAt = now + 250;
+  } else {
+    // In declare_wait, give others a short window to overcall if they can
+    room.timers.declarePassedSeats = [seat];
+    const othersCanOvercall = anyConnectedHumanCanDeclare(room, room.timers.declarePassedSeats);
+    if (othersCanOvercall) {
+      room.timers.declarePauseUntil = now + 5000;
+      room.timers.declarePauseBy = -1;
+    } else {
+      finalizeDeclarePhase(room, now);
+    }
+  }
+  return { ok: true, declaration: res.declaration };
+}
+
+export function handlePassDeclare(room, token, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  if (!room.match || (room.match.phase !== "dealing" && room.match.phase !== "declare_wait")) {
+    return { ok: false, error: "wrong_phase" };
+  }
+  const h = room.match.hand;
+  // Mark current options as seen so auto-pause doesn't immediately re-trigger for the same cards
+  const opts = getAvailableDeclarations(h.hands[seat], h.levelRank, h.declaration, seat);
+  const seen = h.seenDeclKeys[seat] || (h.seenDeclKeys[seat] = []);
+  for (const o of opts) {
+    const k = declKey(o);
+    if (!seen.includes(k)) seen.push(k);
+  }
+  room.lastActivityAt = now;
+
+  if (room.match.phase === "dealing") {
+    if (room.timers.declarePauseBy === seat) {
+      room.timers.declarePauseUntil = null;
+      room.timers.declarePauseBy = null;
+      room.timers.nextDealAt = now + 150;
+    }
+  } else if (room.match.phase === "declare_wait") {
+    if (!room.timers.declarePassedSeats.includes(seat)) {
+      room.timers.declarePassedSeats.push(seat);
+    }
+    if (!anyConnectedHumanCanDeclare(room, room.timers.declarePassedSeats)) {
+      finalizeDeclarePhase(room, now);
+    }
+  }
+  return { ok: true };
+}
+
+function anyConnectedHumanCanDeclare(room, passedSeats = []) {
+  const h = room.match?.hand;
+  if (!h) return false;
+  for (let i = 0; i < 4; i++) {
+    const s = room.seats[i];
+    if (s.type === "human" && s.connected && !s.botTakeover && !passedSeats.includes(i)) {
+      const opts = getAvailableDeclarations(h.hands[i], h.levelRank, h.declaration, i);
+      if (opts.length > 0) return true;
+    }
+  }
+  return false;
+}
+
+function finalizeDeclarePhase(room, now, rng = Math.random) {
+  const h = room.match.hand;
+  // Let bot-controlled seats make a final declaration if they want
+  for (let i = 0; i < 4; i++) {
+    if (isBotControlled(room, i)) {
+      const choice = chooseDeclaration(room.match, i, room.settings.difficulty, rng);
+      if (choice) {
+        const res = applyDeclaration(room.match, choice);
+        if (res.ok) {
+          emitEvent(room, {
+            type: "declaration",
+            seat: i,
+            name: room.seats[i].name,
+            declaration: res.declaration,
+          });
+        }
+      }
+    }
+  }
+  finalizeDeclarationAndGiveKitty(room.match);
+  room.timers.nextDealAt = null;
+  room.timers.declarePauseUntil = null;
+  room.timers.declarePauseBy = null;
+  room.timers.declarePassedSeats = [];
+  emitEvent(room, {
+    type: "kitty_given",
+    dealer: h.dealer,
+    trumpSuit: h.trumpSuit,
+    fallback: !!h.fallbackFlip,
+  });
+  scheduleIfBotTurn(room, now);
+}
+
+export function handleBury(room, token, cardIds, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  if (!room.match || room.match.phase !== "bury") {
+    return { ok: false, error: "wrong_phase" };
+  }
+  const h = room.match.hand;
+  if (h.dealer !== seat) return { ok: false, error: "not_dealer" };
+  if (!Array.isArray(cardIds) || cardIds.length !== 8) {
+    return { ok: false, error: "must_bury_8" };
+  }
+  const hand = h.hands[seat];
+  const cards = cardIds.map((id) => hand.find((c) => c.id === id)).filter(Boolean);
+  if (cards.length !== 8) return { ok: false, error: "card_not_in_hand" };
+
+  const res = applyKittyBurial(room.match, cards);
+  if (!res.ok) return { ok: false, error: res.reason };
+
+  room.lastActivityAt = now;
+  emitEvent(room, { type: "kitty_buried", dealer: seat });
+  scheduleIfBotTurn(room, now);
+  return { ok: true };
+}
+
+export function handlePlay(room, token, cardIds, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  if (!room.match || room.match.phase !== "playing") {
+    return { ok: false, error: "wrong_phase" };
+  }
+  if (room.timers.trickPauseUntil != null) {
+    return { ok: false, error: "trick_paused" };
+  }
+  const h = room.match.hand;
+  if (h.currentTurn !== seat) {
+    return { ok: false, error: "err_not_your_turn" };
+  }
+  if (!Array.isArray(cardIds) || cardIds.length === 0) {
+    return { ok: false, error: "err_select_cards" };
+  }
+  const hand = h.hands[seat];
+  const cards = cardIds.map((id) => hand.find((c) => c.id === id)).filter(Boolean);
+  if (cards.length !== cardIds.length) {
+    return { ok: false, error: "card_not_in_hand" };
+  }
+
+  return performPlay(room, seat, cards, now);
+}
+
+function performPlay(room, seat, cards, now) {
+  const res = executePlay(room.match, seat, cards);
+  if (!res.ok) {
+    return { ok: false, error: res.reasonKey, reasonParams: res.reasonParams };
+  }
+  room.lastActivityAt = now;
+  room.timers.botActionAt = null;
+
+  emitEvent(room, {
+    type: "play",
+    seat,
+    name: room.seats[seat].name,
+    cards: res.playEntry.cards,
+    throwFailed: res.throwFailed,
+    trickComplete: res.trickComplete,
+    completedTrick: res.completedTrick || null,
+    handComplete: res.handComplete,
+    outcome: res.outcome || null,
+  });
+
+  if (res.handComplete) {
+    resetTimers(room);
+  } else if (res.trickComplete) {
+    room.timers.trickPauseUntil = now + TRICK_PAUSE_MS;
+    room.timers.trickContinueSeats = [];
+  } else {
+    scheduleIfBotTurn(room, now);
+  }
+  return { ok: true, result: res };
+}
+
+export function handleContinueTrick(room, token, now = Date.now()) {
+  const seat = findSeatByToken(room, token);
+  if (seat === -1) return { ok: false, error: "not_in_room" };
+  if (room.timers.trickPauseUntil == null) return { ok: true };
+  room.lastActivityAt = now;
+  if (!room.timers.trickContinueSeats.includes(seat)) {
+    room.timers.trickContinueSeats.push(seat);
+  }
+  // Advance as soon as all connected humans (not under bot takeover) have clicked continue
+  const activeHumans = room.seats
+    .filter((s) => s.type === "human" && s.connected && !s.botTakeover)
+    .map((s) => s.seat);
+  if (activeHumans.every((s) => room.timers.trickContinueSeats.includes(s))) {
+    clearTrickPause(room, now);
+  }
+  return { ok: true };
+}
+
+function clearTrickPause(room, now) {
+  room.timers.trickPauseUntil = null;
+  room.timers.trickContinueSeats = [];
+  scheduleIfBotTurn(room, now);
+}
+
+function scheduleIfBotTurn(room, now) {
+  if (!room.match) return;
+  if (room.match.phase === "bury") {
+    if (isBotControlled(room, room.match.hand.dealer)) {
+      room.timers.botActionAt = now + BOT_ACTION_DELAY_MS;
+    }
+  } else if (room.match.phase === "playing" && room.timers.trickPauseUntil == null) {
+    if (isBotControlled(room, room.match.hand.currentTurn)) {
+      room.timers.botActionAt = now + BOT_ACTION_DELAY_MS;
+    }
+  }
+}
+
+/**
+ * Advance timed events (dealing rounds, declare pauses, trick pauses, bot actions).
+ * Returns { changed: boolean, expired: boolean }.
+ */
+export function tickRoom(room, now = Date.now(), rng = Math.random) {
+  if (now - room.lastActivityAt >= ROOM_IDLE_TTL_MS) {
+    return { changed: false, expired: true };
+  }
+  if (!room.match) return { changed: false, expired: false };
+
+  let changed = false;
+  const t = room.timers;
+
+  // 1. Dealing / declare_wait
+  if (room.match.phase === "dealing") {
+    if (t.declarePauseUntil != null && now >= t.declarePauseUntil) {
+      t.declarePauseUntil = null;
+      t.declarePauseBy = null;
+      t.nextDealAt = now;
+      changed = true;
+    }
+    if (t.declarePauseUntil == null && t.nextDealAt != null && now >= t.nextDealAt) {
+      const h = room.match.hand;
+      // Deal one 4-card round (one card per seat)
+      for (let k = 0; k < 4 && h.dealIndex < 100; k++) {
+        const { seat } = dealOneCard(room.match);
+        // Bot declaration check during deal
+        if (h.dealIndex < 100 && isBotControlled(room, seat)) {
+          const choice = chooseDeclaration(room.match, seat, room.settings.difficulty, rng);
+          if (choice) {
+            const res = applyDeclaration(room.match, choice);
+            if (res.ok) {
+              emitEvent(room, {
+                type: "declaration",
+                seat,
+                name: room.seats[seat].name,
+                declaration: res.declaration,
+              });
+            }
+          }
+        }
+      }
+      changed = true;
+
+      if (room.match.phase === "declare_wait") {
+        // Finished dealing all 100 cards
+        t.nextDealAt = null;
+        t.declarePassedSeats = [];
+        if (anyConnectedHumanCanDeclare(room, [])) {
+          t.declarePauseUntil = now + DECLARE_FINAL_WAIT_MS;
+          t.declarePauseBy = -1;
+        } else {
+          finalizeDeclarePhase(room, now, rng);
+        }
+      } else {
+        // Check if any connected human just received a NEW declaration option
+        let pausedSeat = null;
+        for (let i = 0; i < 4; i++) {
+          const s = room.seats[i];
+          if (s.type === "human" && s.connected && !s.botTakeover) {
+            const opts = getAvailableDeclarations(h.hands[i], h.levelRank, h.declaration, i);
+            const seen = h.seenDeclKeys[i] || (h.seenDeclKeys[i] = []);
+            const hasNew = opts.some((o) => !seen.includes(declKey(o)));
+            if (hasNew) {
+              for (const o of opts) {
+                const k = declKey(o);
+                if (!seen.includes(k)) seen.push(k);
+              }
+              if (pausedSeat == null) pausedSeat = i;
+            }
+          }
+        }
+        if (pausedSeat != null) {
+          t.declarePauseUntil = now + DECLARE_AUTO_PAUSE_MS;
+          t.declarePauseBy = pausedSeat;
+          t.nextDealAt = null;
+        } else {
+          const delay = DEAL_ROUND_DELAYS[room.settings.dealSpeed] || DEAL_ROUND_DELAYS.medium;
+          t.nextDealAt = now + delay;
+        }
+      }
+    }
+  } else if (room.match.phase === "declare_wait") {
+    if (t.declarePauseUntil != null && now >= t.declarePauseUntil) {
+      finalizeDeclarePhase(room, now, rng);
+      changed = true;
+    }
+  } else if (room.match.phase === "bury") {
+    if (t.botActionAt != null && now >= t.botActionAt) {
+      t.botActionAt = null;
+      const dealer = room.match.hand.dealer;
+      if (isBotControlled(room, dealer)) {
+        const buried = chooseKittyBurial(room.match, dealer, room.settings.difficulty);
+        applyKittyBurial(room.match, buried);
+        emitEvent(room, { type: "kitty_buried", dealer });
+        scheduleIfBotTurn(room, now);
+        changed = true;
+      }
+    }
+  } else if (room.match.phase === "playing") {
+    if (t.trickPauseUntil != null && now >= t.trickPauseUntil) {
+      clearTrickPause(room, now);
+      changed = true;
+    } else if (t.trickPauseUntil == null && t.botActionAt != null && now >= t.botActionAt) {
+      t.botActionAt = null;
+      const turn = room.match.hand.currentTurn;
+      if (isBotControlled(room, turn)) {
+        const cards = choosePlay(room.match, turn, room.settings.difficulty, rng);
+        performPlay(room, turn, cards, now);
+        changed = true;
+      }
+    }
+  }
+
+  return { changed, expired: false };
+}
+
+/**
+ * Compute the next alarm timestamp (in ms) for the Durable Object.
+ */
+export function getNextAlarmAt(room) {
+  const candidates = [room.lastActivityAt + ROOM_IDLE_TTL_MS];
+  const t = room.timers;
+  if (t.nextDealAt != null) candidates.push(t.nextDealAt);
+  if (t.declarePauseUntil != null) candidates.push(t.declarePauseUntil);
+  if (t.trickPauseUntil != null) candidates.push(t.trickPauseUntil);
+  if (t.botActionAt != null) candidates.push(t.botActionAt);
+  return Math.min(...candidates);
+}
+
+/**
+ * Build a cheat-proof view of the room for a specific seat.
+ * NEVER leaks other players' hands, dealDeck, or buried kitty during play.
+ */
+export function sanitizeStateForSeat(room, mySeat, now = Date.now()) {
+  const seats = room.seats.map((s) => ({
+    seat: s.seat,
+    type: s.type,
+    name: s.name,
+    connected: s.connected,
+    disconnectedAt: s.disconnectedAt,
+    botTakeover: s.botTakeover,
+    isHost: s.token != null && s.token === room.hostToken,
+  }));
+
+  const isHost = mySeat >= 0 && room.seats[mySeat]?.token === room.hostToken;
+
+  let matchView = null;
+  if (room.match) {
+    const m = room.match;
+    const h = m.hand;
+    const revealKitty = m.phase === "hand_summary" || m.phase === "match_over";
+    const myHand = h && mySeat >= 0 ? h.hands[mySeat] : [];
+    const availDecls =
+      h && mySeat >= 0 && (m.phase === "dealing" || m.phase === "declare_wait")
+        ? getAvailableDeclarations(myHand, h.levelRank, h.declaration, mySeat)
+        : [];
+
+    matchView = {
+      teamLevels: m.teamLevels,
+      roundNumber: m.roundNumber,
+      dealer: m.dealer,
+      matchWinnerTeam: m.matchWinnerTeam,
+      phase: m.phase,
+      history: m.history.slice(-10),
+      hand: h
+        ? {
+            roundNumber: h.roundNumber,
+            levelIndex: h.levelIndex,
+            levelRank: h.levelRank,
+            dealer: h.dealer,
+            trumpSuit: h.trumpSuit,
+            declaration: h.declaration,
+            declarationHistory: h.declarationHistory || [],
+            fallbackFlip: h.fallbackFlip,
+            dealIndex: h.dealIndex,
+            myHand,
+            handCounts: h.hands.map((cards) => cards.length),
+            kittyCount: h.kitty.length,
+            kitty: revealKitty ? h.kitty : null,
+            defenderPoints: h.defenderPoints,
+            currentLeader: h.currentLeader,
+            currentTurn: h.currentTurn,
+            currentTrick: h.currentTrick,
+            lastTrick: h.lastTrick,
+            trickNumber: h.trickNumber,
+            outcome: h.outcome,
+            availableDeclarations: availDecls,
+          }
+        : null,
+    };
+  }
+
+  return {
+    type: "state",
+    serverNow: now,
+    code: room.code,
+    status: room.status,
+    mySeat,
+    isHost,
+    settings: room.settings,
+    seats,
+    timers: {
+      declarePauseRemainingMs:
+        room.timers.declarePauseUntil != null
+          ? Math.max(0, room.timers.declarePauseUntil - now)
+          : 0,
+      declarePauseBy: room.timers.declarePauseBy,
+      declarePassed: mySeat >= 0 && room.timers.declarePassedSeats.includes(mySeat),
+      trickPauseRemainingMs:
+        room.timers.trickPauseUntil != null
+          ? Math.max(0, room.timers.trickPauseUntil - now)
+          : 0,
+      trickContinued: mySeat >= 0 && room.timers.trickContinueSeats.includes(mySeat),
+    },
+    lastEvent: room.lastEvent,
+    match: matchView,
+  };
+}
