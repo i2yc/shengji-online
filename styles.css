@@ -544,7 +544,7 @@ html, body {
   transform: translateY(-13px);
   border-color: var(--gold);
   box-shadow: 0 8px 16px rgba(244, 203, 103, 0.55);
-  z-index: 20 !important;
+  /* Keep inline stacking order so neighboring card indexes remain visible. */
 }
 
 .pcard.is-trump {
@@ -2058,3 +2058,190 @@ html #app #feltGrid #seat1.large-play:not(.has-declaration) {
   border-color: #fff3c4;
   box-shadow: 0 0 14px rgba(243, 210, 122, 0.7);
 }
+
+/* Keep the entire hand visible above the bottom controls and clear of the table. */
+.hud {
+  gap: 3px 6px;
+  padding: 5px 8px;
+}
+.app-shell.short-screen .hud { padding: 3px 6px; }
+.hud-left {
+  flex-shrink: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 3px 5px;
+}
+.hud-center {
+  padding-top: 0;
+  gap: 4px;
+}
+.trump-pill {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.points-pill { flex-shrink: 0; }
+.hud-right { flex-shrink: 0; }
+.app-shell.very-short-screen .hud .brand-badge { display: none; }
+
+.table-area { overflow: hidden; }
+.table-felt {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+}
+.table-middle {
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.table-middle .seat {
+  min-width: 0;
+  max-width: 100%;
+}
+.table-middle .seat .seat-tag { white-space: normal; }
+.seat-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 12em;
+}
+.table-felt .trick-slot,
+.table-felt .played-cards { max-width: 100%; }
+.table-felt .played-cards {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px;
+}
+.declare-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+.app-shell.very-short-screen .table-area {
+  padding: 2px 6px;
+  overflow-y: auto;
+}
+.app-shell.very-short-screen .seat { gap: 1px; }
+.app-shell.very-short-screen .seat-south-play {
+  flex-direction: row;
+  justify-content: center;
+  margin-bottom: 0;
+}
+.app-shell.very-short-screen .declare-bar .act-btn,
+.app-shell.very-short-screen .deal-declare-btn {
+  padding: 3px 5px;
+  font-size: 11px;
+}
+
+.hand-dock {
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
+  width: 100%;
+  padding-bottom: max(28px, var(--safe-bottom));
+}
+.action-bar {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+.south-info {
+  min-width: 0;
+  flex: 0 1 auto;
+  white-space: nowrap;
+}
+.south-info .seat-name { min-width: 0; }
+.action-buttons {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+.action-buttons .act-btn {
+  white-space: nowrap;
+  padding-left: 9px;
+  padding-right: 9px;
+}
+.action-buttons .act-primary { min-width: 62px; }
+.hand-rows {
+  isolation: isolate;
+  gap: 14px;
+  padding-top: 14px;
+}
+.app-shell.short-screen .hand-rows {
+  gap: 14px;
+  padding-top: 14px;
+}
+.app-shell.very-short-screen .hand-dock {
+  padding-bottom: max(16px, var(--safe-bottom));
+}
+.app-shell.very-short-screen .hand-rows {
+  gap: 8px;
+  padding-top: 8px;
+}
+.pcard {
+  padding-left: 3px;
+  padding-right: 2px;
+}
+@media (max-width: 380px) {
+  .action-bar { gap: 3px; }
+  .south-info { font-size: 11px; gap: 3px; }
+}
+
+/* Two compact header rows during a game. */
+.app-shell .hud {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 4px;
+  padding: 5px 6px;
+}
+.app-shell .hud-left { display: contents; }
+.app-shell .hud .brand-badge { grid-row: 1; grid-column: 1; font-size: 13px; }
+.app-shell .hud .room-chip {
+  grid-row: 1;
+  grid-column: 2;
+  padding: 3px 6px;
+  white-space: nowrap;
+}
+.app-shell .hud-right {
+  grid-row: 1;
+  grid-column: 4;
+  gap: 3px;
+}
+.app-shell .hud .hud-btn { padding: 0 5px; min-width: 28px; }
+.app-shell .hud-center { display: contents; }
+.app-shell .hud .level-pill {
+  grid-row: 2;
+  grid-column: 1 / 3;
+  justify-self: start;
+}
+.app-shell .hud .trump-pill {
+  grid-row: 2;
+  grid-column: 3;
+  justify-self: center;
+}
+.app-shell .hud .points-pill {
+  grid-row: 2;
+  grid-column: 4;
+  justify-self: end;
+}
+.app-shell .hud .level-pill,
+.app-shell .hud .trump-pill,
+.app-shell .hud .points-pill {
+  font-size: 11px;
+  padding: 3px 5px;
+}
+.app-shell .action-bar {
+  flex-wrap: wrap;
+}
+.app-shell .south-info {
+  flex: 0 1 auto;
+  min-height: 24px;
+  box-sizing: border-box;
+}
+.app-shell .action-buttons { margin-left: auto; }

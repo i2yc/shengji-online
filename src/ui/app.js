@@ -79,7 +79,7 @@ function inviteUrl(code) {
 }
 
 function cardColorClass(card) {
-  if (card.suit === "JOKER") return card.rank === "BJ" ? "red joker" : "black joker";
+  if (card.suit === "JOKER") return card.rank === "BJ" ? "joker-bj" : "joker-sj";
   return SUIT_COLOR[card.suit] === "red" ? "red" : "black";
 }
 
@@ -833,17 +833,48 @@ function renderPlayerHand(h) {
   const sorted = sortHand(h.myHand || [], h.levelRank, h.trumpSuit);
   if (sorted.length === 0) return;
 
-  const splitAt = sorted.length > 13 ? Math.ceil(sorted.length / 2) : sorted.length;
-  const rows = splitAt < sorted.length ? [sorted.slice(0, splitAt), sorted.slice(splitAt)] : [sorted];
+  // Match Sheng Ji Solo: overlap cards in 1, 2, or 3 balanced rows.
+  const numRows = sorted.length > 25 ? 3 : sorted.length > 12 ? 2 : 1;
+  const rows = [];
+  const baseSize = Math.ceil(sorted.length / numRows);
+  for (let i = 0; i < sorted.length; i += baseSize) {
+    rows.push(sorted.slice(i, i + baseSize));
+  }
+
+  const measured = container.clientWidth - 8;
+  const availW = measured > 0 ? Math.min(measured, 540) : Math.min(window.innerWidth, 560) - 20;
+  const cardW = 46;
 
   for (const rowCards of rows) {
     const row = document.createElement("div");
     row.className = "hand-row";
-    for (const c of rowCards) {
-      row.appendChild(renderHandCard(c, h.levelRank, h.trumpSuit, selectedIds.has(c.id)));
+    let overlap = 0;
+    if (rowCards.length > 1) {
+      const needed = rowCards.length * cardW;
+      overlap = needed > availW
+        ? Math.floor((availW - needed) / (rowCards.length - 1)) - 1
+        : -4;
     }
+    rowCards.forEach((c, idx) => {
+      const cardEl = renderHandCard(c, h.levelRank, h.trumpSuit, selectedIds.has(c.id));
+      if (idx > 0) cardEl.style.marginLeft = overlap + "px";
+      cardEl.style.zIndex = String(idx + 1);
+      row.appendChild(cardEl);
+    });
     container.appendChild(row);
   }
+}
+
+// Track the visible viewport as Safari's address and bottom toolbars change.
+function syncVisibleViewport() {
+  const vv = window.visualViewport;
+  if (vv && Math.abs(vv.scale - 1) > 0.01) return;
+  const height = vv ? Math.min(window.innerHeight, vv.height) : window.innerHeight;
+  const app = el("app");
+  app.style.height = Math.round(height) + "px";
+  app.style.maxHeight = Math.round(height) + "px";
+  app.classList.toggle("short-screen", height <= 720);
+  app.classList.toggle("very-short-screen", height <= 600);
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1133,20 @@ function init() {
     }
     if (changed) renderGameTable();
   }, 500);
+
+  const onViewportChange = () => {
+    syncVisibleViewport();
+    if (roomState?.status === "playing" && roomState.match?.hand) {
+      renderPlayerHand(roomState.match.hand);
+    }
+  };
+  window.addEventListener("resize", onViewportChange);
+  window.addEventListener("orientationchange", onViewportChange);
+  window.addEventListener("pageshow", onViewportChange);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", onViewportChange);
+  }
+  syncVisibleViewport();
 
   // Check ?room=ABCD query param
   const params = new URLSearchParams(window.location.search);
