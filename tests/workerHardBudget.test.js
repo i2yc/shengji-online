@@ -101,8 +101,12 @@ for (const n of [4, 6]) {
         assert.ok(next >= now);
         now = Math.max(now + 1, next);
         const before = room.timers.botCommitAt;
+        const seq = room.eventSeq;
+        const paused = room.timers.trickPauseUntil != null;
         const res = R.tickRoom(room, now, rng);
-        if (res.changed && before != null && ["play", "kitty_buried"].includes(room.lastEvent?.type)) {
+        const event = room.eventSeq !== seq ? room.lastEvent?.type : null;
+        if (before != null && ["play", "kitty_buried"].includes(event)) {
+          assert.equal(paused, false, "Hard bot must not play during a trick pause");
           assert.ok(now >= before, "Hard bot must respect the normal thinking delay");
         }
         if (!restored && room.match.phase === "playing" && !res.changed) {

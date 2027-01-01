@@ -920,6 +920,11 @@ function performPlay(room, seat, cards, now) {
   } else if (res.trickComplete) {
     room.timers.trickPauseUntil = now + TRICK_PAUSE_MS;
     room.timers.trickContinueSeats = [];
+    // Use the between-trick pause to prepare a Hard bot's next lead.
+    if (room.settings.difficulty === "hard" && isBotControlled(room, room.match.hand.currentTurn)) {
+      room.timers.botActionAt = now + BOT_SLICE_DELAY_MS;
+      room.timers.botCommitAt = room.timers.trickPauseUntil + BOT_ACTION_DELAY_MS;
+    }
   } else {
     scheduleIfBotTurn(room, now);
   }
@@ -964,7 +969,12 @@ function scheduleIfBotTurn(room, now) {
       const h = room.match.hand;
       const forced = room.match.phase === "playing" && h.currentTrick.length > 0 &&
         h.hands[h.currentTurn].length === h.currentTrick[0].cards.length;
-      room.timers.botActionAt = now + (forced ? BOT_ACTION_DELAY_MS : BOT_SLICE_DELAY_MS);
+      const prepared = pendingHardSearches.get(room);
+      const m = room.match;
+      const preparedKey = "play:" + h.roundNumber + ":" + h.playedTricks.length + ":" + h.currentTrick.length + ":" + h.currentTurn + ":" + (m.settings?.allowThrows !== false);
+      const ready = room.match.phase === "playing" && prepared && prepared.match === m &&
+        prepared.key === preparedKey && prepared.stage === 3;
+      room.timers.botActionAt = now + (forced || ready ? BOT_ACTION_DELAY_MS : BOT_SLICE_DELAY_MS);
       room.timers.botCommitAt = now + BOT_ACTION_DELAY_MS;
     } else {
       room.timers.botActionAt = now + BOT_ACTION_DELAY_MS;
@@ -1145,6 +1155,12 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
     if (t.trickPauseUntil != null && now >= t.trickPauseUntil) {
       clearTrickPause(room, now);
       changed = true;
+    } else if (t.trickPauseUntil != null && t.botActionAt != null && now >= t.botActionAt) {
+      t.botActionAt = null;
+      const turn = room.match.hand.currentTurn;
+      if (room.settings.difficulty === "hard" && isBotControlled(room, turn)) {
+        advanceHardBot(room, turn, false, now, rng);
+      }
     } else if (t.trickPauseUntil == null && t.botActionAt != null && now >= t.botActionAt) {
       t.botActionAt = null;
       const turn = room.match.hand.currentTurn;
@@ -1166,6 +1182,16 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
   return { changed, expired: false };
 }
 
+let diagnostic = null;
+let diagnosticsEnabled = false;
+export function setBotDiagnostics(enabled) {
+  diagnosticsEnabled = enabled;
+  diagnostic = null;
+}
+export function getLastBotDiagnostic() {
+  return diagnostic;
+}
+
 function advanceHardBot(room, seat, burying, now, rng) {
   const t = room.timers;
   const m = room.match;
@@ -1176,8 +1202,15 @@ function advanceHardBot(room, seat, burying, now, rng) {
     entry = { key, match: m, stage: 0, slices: 0, base: null, search: null, cards: null };
     pendingHardSearches.set(room, entry);
   }
+  if (diagnosticsEnabled) {
+    diagnostic = { phase: burying ? "bury" : "play", stage: entry.stage, cards: h.hands[seat].length, players: h.hands.length };
+  }
   try {
     if (entry.stage === 3) {
+      if (t.trickPauseUntil != null) {
+        t.botActionAt = null;
+        return { pending: true };
+      }
       if (t.botCommitAt != null && now < t.botCommitAt) {
         t.botActionAt = t.botCommitAt;
         return { pending: true };
@@ -1238,9 +1271,15 @@ function advanceHardBot(room, seat, burying, now, rng) {
       entry.cards = entry.search ? finishSearch(entry.search) : entry.base;
       entry.stage = 3;
     }
+    if (diagnosticsEnabled && diagnostic) {
+      diagnostic.units = entry.search?.lastWorkUnits || 0;
+      diagnostic.next = entry.stage;
+    }
     if (entry.stage === 3) {
       if (!entry.cards) entry.cards = entry.search ? finishSearch(entry.search) : entry.base;
-      t.botActionAt = Math.max(now + BOT_SLICE_DELAY_MS, t.botCommitAt || 0);
+      t.botActionAt = t.trickPauseUntil != null
+        ? null
+        : Math.max(now + BOT_SLICE_DELAY_MS, t.botCommitAt || 0);
     } else {
       t.botActionAt = now + BOT_SLICE_DELAY_MS;
     }

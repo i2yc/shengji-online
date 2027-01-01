@@ -518,6 +518,9 @@ function fastChooseFollow(hand, currentTrick, seat, numPlayers, voidMasks, ctx) 
   return buildLegalFollow(hand, leadCards, levelRank, trumpSuit, false);
 }
 
+const reusableRankCounts = new Uint8Array(32 * 1024);
+const touchedRankCounts = [];
+
 function evalRemainingHands(hands, myTeam, kittyPts, ctx) {
   const { getTr, getPow, getES } = ctx;
   let score = 0;
@@ -530,7 +533,6 @@ function evalRemainingHands(hands, myTeam, kittyPts, ctx) {
     let val = 0;
     let trumpCount = 0;
     let suitMask = 0;
-    const rankCounts = new Map();
     for (let i = 0; i < h.length; i++) {
       const c = h[i];
       const p = getPow(c);
@@ -547,11 +549,14 @@ function evalRemainingHands(hands, myTeam, kittyPts, ctx) {
         else if (p === 10) val += 1.0;
       }
       const key = SUIT_BIT[es] * 1024 + p;
-      const cnt = (rankCounts.get(key) || 0) + 1;
-      rankCounts.set(key, cnt);
+      const cnt = reusableRankCounts[key] + 1;
+      if (cnt === 1) touchedRankCounts.push(key);
+      reusableRankCounts[key] = cnt;
       if (cnt === 2) val += 1.8;
       else if (cnt === 3) val += 4.0;
     }
+    for (let i = 0; i < touchedRankCounts.length; i++) reusableRankCounts[touchedRankCounts[i]] = 0;
+    touchedRankCounts.length = 0;
     if (isMy) myTeamTrumps += trumpCount;
     else oppTeamTrumps += trumpCount;
     const sideSuitsPresent =

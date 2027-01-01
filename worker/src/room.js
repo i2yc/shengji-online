@@ -25,6 +25,8 @@ import {
   handleContinueTrick,
   tickRoom,
   getNextAlarmAt,
+  setBotDiagnostics,
+  getLastBotDiagnostic,
   sanitizeStateForSeat,
   findSeatByToken,
   setVoiceState,
@@ -559,7 +561,12 @@ export class ShengjiRoom extends DurableObject {
   async alarm() {
     if (!this.room) return;
     const now = Date.now();
+    const diagnostics = this.env?.BOT_DIAGNOSTICS === "1";
+    setBotDiagnostics(diagnostics);
     const { changed, expired } = tickRoom(this.room, now);
+    if (diagnostics) {
+      console.log("bot-step", JSON.stringify(getLastBotDiagnostic() || { phase: this.room?.match?.phase, changed }));
+    }
     if (expired) {
       this.cleanupRoom();
       return;

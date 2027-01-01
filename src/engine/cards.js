@@ -112,8 +112,14 @@ export function effectiveSuit(card, levelRank, trumpSuit) {
   return isTrump(card, levelRank, trumpSuit) ? "TRUMP" : card.suit;
 }
 
+const nonLevelRankCache = new Map();
 export function getNonLevelRanks(levelRank) {
-  return REGULAR_RANKS.filter((r) => r !== levelRank);
+  let ranks = nonLevelRankCache.get(levelRank);
+  if (!ranks) {
+    ranks = REGULAR_RANKS.filter((r) => r !== levelRank);
+    nonLevelRankCache.set(levelRank, ranks);
+  }
+  return ranks;
 }
 
 /**
