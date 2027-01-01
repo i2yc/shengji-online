@@ -26,8 +26,8 @@ import {
 
 // Workers do not advance the clock during synchronous execution. Use fixed work
 // budgets, and give initialization, searching, and committing separate alarms.
-const BOT_SLICE_DELAY_MS = 25;
-const BOT_MAX_SLICES = 40;
+const BOT_SLICE_DELAY_MS = 5;
+const BOT_MAX_SLICES = 60;
 const pendingHardSearches = new WeakMap();
 
 // Smaller fixed budgets warm the isolate gradually without relying on a clock.
@@ -48,6 +48,7 @@ export function getOnlineHardSearchOptions(matchState, burying = false) {
     maxCandidates: 5,
     horizon: 1,
     endgameCards: 6,
+    prune: true,
   };
 }
 
@@ -1244,8 +1245,8 @@ function advanceHardBot(room, seat, burying, now, rng) {
         ? chooseKittyBurialHeuristic(m, seat, "hard")
         : choosePlayHeuristic(m, seat, "hard", rng);
       entry.stage = 1;
-      // Once warm, initialize the candidate search in the same alarm.
-      if (!burying && workerSearchAlarms > 32) {
+      // Once warm, smaller late-game positions can initialize candidates in the same alarm.
+      if (!burying && workerSearchAlarms > 32 && h.hands[seat].length <= 12) {
         entry.search = createPlaySearch(m, seat, entry.base, rng, getOnlineHardSearchOptions(m, false));
         entry.stage = entry.search.done ? 3 : 2;
       }
@@ -1256,13 +1257,16 @@ function advanceHardBot(room, seat, burying, now, rng) {
         : createPlaySearch(m, seat, entry.base, rng, opts);
       entry.stage = entry.search.done ? 3 : 2;
     } else {
-      // Burial starts with full hands, so each simulated action is more expensive.
+      // Larger hands make sampling, simulation and evaluation more expensive.
+      // Cloudflare measurements showed early-game steps cost several times more.
       const remaining = h.hands[seat].length;
-      const scaledBudget = burying
-        ? Math.floor(budget / 2)
-        : remaining > 16
-          ? Math.floor(budget * 0.8)
-          : budget;
+      const six = h.hands.length === 6;
+      let limit;
+      if (burying) limit = six ? 24 : 32;
+      else if (remaining > 16) limit = six ? 32 : 40;
+      else if (remaining > 10) limit = six ? 48 : 60;
+      else limit = six ? 72 : 88;
+      const scaledBudget = Math.min(budget, limit);
       stepSearchWork(entry.search, scaledBudget);
       if (entry.search.done) entry.stage = 3;
     }

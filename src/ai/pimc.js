@@ -1097,6 +1097,7 @@ export function createPlaySearch(matchState, seat, basePick, rng = Math.random, 
 
   return {
     kind: "play",
+    prune: opts.prune === true,
     done: false,
     matchState,
     seat,
@@ -1273,6 +1274,7 @@ function* deterministicSearchSteps(search) {
 
     const scores = new Float64Array(search.cands.length);
     for (let k = 0; k < search.cands.length; k++) {
+      if (search.active && !search.active[k]) continue;
       let it;
       if (search.kind === "play") {
         it = simulateRolloutSteps(search.matchState, det, search.seat, search.cands[k],
@@ -1304,6 +1306,27 @@ function* deterministicSearchSteps(search) {
     }
     for (let k = 0; k < scores.length; k++) search.totals[k] += scores[k];
     search.completedSamples++;
+
+    // Deterministic successive pruning reduces the number of Worker alarms.
+    if (search.prune && search.kind === "play" &&
+        (search.completedSamples === 4 || search.completedSamples === 8)) {
+      const n = search.completedSamples;
+      search.active ??= search.cands.map(() => true);
+      const values = search.cands.map((_, k) =>
+        search.active[k] ? search.totals[k] / n + (k === 0 ? search.basePrior : 0) : -Infinity);
+      const best = Math.max(...values);
+      const margin = n === 4 ? 8 : 3;
+      for (let k = 0; k < values.length; k++) {
+        if (search.active[k] && best - values[k] > margin) {
+          search.active[k] = false;
+          search.totals[k] = -1e15;
+        }
+      }
+      if (search.active.filter(Boolean).length <= 1) {
+        search.done = true;
+        break;
+      }
+    }
   }
   search.done = true;
 }
