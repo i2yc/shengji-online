@@ -17,17 +17,39 @@ import {
   chooseKittyBurialHeuristic,
   choosePlay,
   choosePlayHeuristic,
-  createHardBurialSearch,
-  createHardPlaySearch,
+  createBurialSearch,
+  createPlaySearch,
   finishSearch,
-  stepSearch,
+  stepSearchWork,
+  WORKER_STEP_UNITS,
 } from "../../src/ai/index.js";
 
-// Per-room in-memory time-sliced PIMC search state for Cloudflare Worker free-plan CPU safety (<= 10 ms/invocation)
-const BOT_SLICE_CPU_MS = 4.5;
-const BOT_SLICE_DELAY_MS = 60;
-const BOT_MAX_SLICES = 3;
+// Workers do not advance the clock during synchronous execution. Use fixed work
+// budgets, and give initialization, searching, and committing separate alarms.
+const BOT_SLICE_DELAY_MS = 25;
+const BOT_MAX_SLICES = 40;
 const pendingHardSearches = new WeakMap();
+
+// Smaller fixed budgets warm the isolate gradually without relying on a clock.
+let workerSearchAlarms = 0;
+
+export function getOnlineHardSearchOptions(matchState, burying = false) {
+  const six = matchState.hand.hands.length === 6;
+  if (burying) {
+    return {
+      maxSamples: six ? 3 : 4,
+      maxCandidates: 3,
+      burialHorizon: 4,
+    };
+  }
+  const endgame = matchState.hand.hands[matchState.hand.currentTurn].length <= 6;
+  return {
+    maxSamples: endgame ? (six ? 10 : 12) : (six ? 16 : 18),
+    maxCandidates: 5,
+    horizon: 1,
+    endgameCards: 6,
+  };
+}
 
 export const SEAT_BOT_NAMES = [
   "电脑·南",
@@ -930,13 +952,23 @@ function clearTrickPause(room, now) {
 
 function scheduleIfBotTurn(room, now) {
   if (!room.match) return;
+  let scheduled = false;
   if (room.match.phase === "bury") {
-    if (isBotControlled(room, room.match.hand.dealer)) {
-      room.timers.botActionAt = now + BOT_ACTION_DELAY_MS;
-    }
+    scheduled = isBotControlled(room, room.match.hand.dealer);
   } else if (room.match.phase === "playing" && room.timers.trickPauseUntil == null) {
-    if (isBotControlled(room, room.match.hand.currentTurn)) {
+    scheduled = isBotControlled(room, room.match.hand.currentTurn);
+  }
+  if (scheduled) {
+    if (room.settings.difficulty === "hard") {
+      // Compute during the normal thinking delay, but don't reveal the move earlier.
+      const h = room.match.hand;
+      const forced = room.match.phase === "playing" && h.currentTrick.length > 0 &&
+        h.hands[h.currentTurn].length === h.currentTrick[0].cards.length;
+      room.timers.botActionAt = now + (forced ? BOT_ACTION_DELAY_MS : BOT_SLICE_DELAY_MS);
+      room.timers.botCommitAt = now + BOT_ACTION_DELAY_MS;
+    } else {
       room.timers.botActionAt = now + BOT_ACTION_DELAY_MS;
+      delete room.timers.botCommitAt;
     }
   }
 }
@@ -945,6 +977,53 @@ function scheduleIfBotTurn(room, now) {
  * Advance timed events (dealing rounds, declare pauses, trick pauses, bot actions).
  * Returns { changed: boolean, expired: boolean }.
  */
+// Warm the search code in small deterministic chunks during the otherwise
+// inexpensive dealing alarms. This synthetic game never affects the real room.
+let warmupIterator = null;
+let warmupDone = false;
+
+function* warmupHardBot() {
+  let seed = 1234567;
+  const rng = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (const n of [4, 6]) {
+    const m = startNewHand(createMatchState({ numPlayers: n, difficulty: "hard" }), rng);
+    while (m.hand.dealIndex < m.dealTotal) {
+      for (let i = 0; i < 4 * n && m.hand.dealIndex < m.dealTotal; i++) dealOneCard(m);
+      if (m.hand.dealIndex % (16 * n) === 0) yield;
+    }
+    finalizeDeclarationAndGiveKitty(m);
+    yield;
+    const dealer = m.hand.dealer;
+    const baseBurial = chooseKittyBurialHeuristic(m, dealer, "hard");
+    yield;
+    const burial = createBurialSearch(m, dealer, baseBurial, rng, {
+      maxSamples: 1, maxCandidates: 2, burialHorizon: 2,
+    });
+    yield;
+    while (!burial.done) {
+      stepSearchWork(burial, 16);
+      yield;
+    }
+    applyKittyBurial(m, finishSearch(burial));
+    yield;
+    for (let turn = 0; turn < 3 && m.phase === "playing"; turn++) {
+      const seat = m.hand.currentTurn;
+      const base = choosePlayHeuristic(m, seat, "hard", rng);
+      yield;
+      const search = createPlaySearch(m, seat, base, rng, { maxSamples: 1, maxCandidates: 3 });
+      yield;
+      while (!search.done) {
+        stepSearchWork(search, 16);
+        yield;
+      }
+      executePlay(m, seat, finishSearch(search));
+    }
+  }
+}
+
 export function tickRoom(room, now = Date.now(), rng = Math.random) {
   if (now - room.lastActivityAt >= ROOM_IDLE_TTL_MS) {
     return { changed: false, expired: true };
@@ -986,6 +1065,19 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
         }
       }
       changed = true;
+
+      if (room.match.phase === "dealing" && room.settings.difficulty === "hard" && !warmupDone) {
+        try {
+          warmupIterator ??= warmupHardBot();
+          if (warmupIterator.next().done) {
+            warmupDone = true;
+            warmupIterator = null;
+          }
+        } catch {
+          warmupDone = true;
+          warmupIterator = null;
+        }
+      }
 
       if (room.match.phase === "declare_wait") {
         // Finished dealing all cards
@@ -1037,32 +1129,9 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
       if (isBotControlled(room, dealer)) {
         let buried;
         if (room.settings.difficulty === "hard") {
-          try {
-            let entry = pendingHardSearches.get(room);
-          const key = `bury:${room.match.hand.roundNumber}:${dealer}`;
-          if (!entry || entry.key !== key) {
-            entry = {
-              key,
-              slices: 0,
-              search: createHardBurialSearch(room.match, dealer, rng, {
-                maxSamples: room.numPlayers === 6 ? 10 : 12,
-              }),
-            };
-            pendingHardSearches.set(room, entry);
-          }
-          entry.slices++;
-          const done = stepSearch(entry.search, BOT_SLICE_CPU_MS);
-          if (!done && entry.slices < BOT_MAX_SLICES) {
-            t.botActionAt = now + BOT_SLICE_DELAY_MS;
-            return { changed: false, expired: false };
-          }
-          buried = finishSearch(entry.search);
-          pendingHardSearches.delete(room);
-          } catch (err) {
-            // Search failed: fall back to the heuristic burial so the game never stalls.
-            pendingHardSearches.delete(room);
-            buried = chooseKittyBurialHeuristic(room.match, dealer, "hard");
-          }
+          const result = advanceHardBot(room, dealer, true, now, rng);
+          if (result.pending) return { changed: false, expired: false };
+          buried = result.cards;
         } else {
           buried = chooseKittyBurial(room.match, dealer, room.settings.difficulty, rng);
         }
@@ -1082,33 +1151,9 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
       if (isBotControlled(room, turn)) {
         let cards;
         if (room.settings.difficulty === "hard") {
-          try {
-            let entry = pendingHardSearches.get(room);
-          const key = `play:${room.match.hand.roundNumber}:${room.match.hand.playedTricks.length}:${room.match.hand.currentTrick.length}:${turn}`;
-          if (!entry || entry.key !== key) {
-            entry = {
-              key,
-              slices: 0,
-              search: createHardPlaySearch(room.match, turn, rng, {
-                maxSamples: room.numPlayers === 6 ? 18 : 20,
-                endgameCards: 6,
-              }),
-            };
-            pendingHardSearches.set(room, entry);
-          }
-          entry.slices++;
-          const done = stepSearch(entry.search, BOT_SLICE_CPU_MS);
-          if (!done && entry.slices < BOT_MAX_SLICES) {
-            t.botActionAt = now + BOT_SLICE_DELAY_MS;
-            return { changed: false, expired: false };
-          }
-          cards = finishSearch(entry.search);
-          pendingHardSearches.delete(room);
-          } catch (err) {
-            // Search failed: fall back to the heuristic play so the game never stalls.
-            pendingHardSearches.delete(room);
-            cards = choosePlayHeuristic(room.match, turn, "hard", rng);
-          }
+          const result = advanceHardBot(room, turn, false, now, rng);
+          if (result.pending) return { changed: false, expired: false };
+          cards = result.cards;
         } else {
           cards = choosePlay(room.match, turn, room.settings.difficulty, rng);
         }
@@ -1119,6 +1164,100 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
   }
 
   return { changed, expired: false };
+}
+
+function advanceHardBot(room, seat, burying, now, rng) {
+  const t = room.timers;
+  const m = room.match;
+  const h = m.hand;
+  const key = (burying ? "bury" : "play") + ":" + h.roundNumber + ":" + h.playedTricks.length + ":" + h.currentTrick.length + ":" + seat + ":" + (m.settings?.allowThrows !== false);
+  let entry = pendingHardSearches.get(room);
+  if (!entry || entry.key !== key || entry.match !== m) {
+    entry = { key, match: m, stage: 0, slices: 0, base: null, search: null, cards: null };
+    pendingHardSearches.set(room, entry);
+  }
+  try {
+    if (entry.stage === 3) {
+      if (t.botCommitAt != null && now < t.botCommitAt) {
+        t.botActionAt = t.botCommitAt;
+        return { pending: true };
+      }
+      pendingHardSearches.delete(room);
+      delete t.botCommitAt;
+      return { pending: false, cards: entry.cards };
+    }
+
+    if (!burying && entry.stage === 0 && h.currentTrick.length > 0 &&
+        h.hands[seat].length === h.currentTrick[0].cards.length &&
+        (t.botCommitAt == null || now >= t.botCommitAt)) {
+      pendingHardSearches.delete(room);
+      delete t.botCommitAt;
+      return { pending: false, cards: h.hands[seat].slice() };
+    }
+    workerSearchAlarms++;
+    entry.slices++;
+    const budget = workerSearchAlarms <= 8
+      ? 32
+      : workerSearchAlarms <= 32
+        ? 80
+        : WORKER_STEP_UNITS;
+    if (entry.stage === 0 && !burying && h.currentTrick.length > 0 &&
+        h.hands[seat].length === h.currentTrick[0].cards.length) {
+      entry.base = h.hands[seat].slice();
+      entry.cards = entry.base;
+      entry.stage = 3;
+    } else if (entry.stage === 0) {
+      entry.base = burying
+        ? chooseKittyBurialHeuristic(m, seat, "hard")
+        : choosePlayHeuristic(m, seat, "hard", rng);
+      entry.stage = 1;
+      // Once warm, initialize the candidate search in the same alarm.
+      if (!burying && workerSearchAlarms > 32) {
+        entry.search = createPlaySearch(m, seat, entry.base, rng, getOnlineHardSearchOptions(m, false));
+        entry.stage = entry.search.done ? 3 : 2;
+      }
+    } else if (entry.stage === 1) {
+      const opts = getOnlineHardSearchOptions(m, burying);
+      entry.search = burying
+        ? createBurialSearch(m, seat, entry.base, rng, opts)
+        : createPlaySearch(m, seat, entry.base, rng, opts);
+      entry.stage = entry.search.done ? 3 : 2;
+    } else {
+      // Burial starts with full hands, so each simulated action is more expensive.
+      const remaining = h.hands[seat].length;
+      const scaledBudget = burying
+        ? Math.floor(budget / 2)
+        : remaining > 16
+          ? Math.floor(budget * 0.8)
+          : budget;
+      stepSearchWork(entry.search, scaledBudget);
+      if (entry.search.done) entry.stage = 3;
+    }
+
+    if (entry.stage !== 3 && entry.slices >= BOT_MAX_SLICES) {
+      entry.cards = entry.search ? finishSearch(entry.search) : entry.base;
+      entry.stage = 3;
+    }
+    if (entry.stage === 3) {
+      if (!entry.cards) entry.cards = entry.search ? finishSearch(entry.search) : entry.base;
+      t.botActionAt = Math.max(now + BOT_SLICE_DELAY_MS, t.botCommitAt || 0);
+    } else {
+      t.botActionAt = now + BOT_SLICE_DELAY_MS;
+    }
+    return { pending: true };
+  } catch (err) {
+    try {
+      entry.cards = entry.base || (burying
+        ? chooseKittyBurialHeuristic(m, seat, "hard")
+        : choosePlayHeuristic(m, seat, "hard", rng));
+      entry.stage = 3;
+      t.botActionAt = Math.max(now + BOT_SLICE_DELAY_MS, t.botCommitAt || 0);
+      return { pending: true };
+    } catch {
+      pendingHardSearches.delete(room);
+      throw err;
+    }
+  }
 }
 
 /**

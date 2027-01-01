@@ -118,44 +118,62 @@ export function sampleDeterminization(matchState, mySeat, tracker, rng = Math.ra
   dealt[mySeat] = myHand.slice();
   let kitty = amDealer ? myKitty.slice() : [];
 
+  const eligibility = Object.create(null);
+  const capacity = Object.create(null);
+  for (const sl of slots) {
+    sl.allowed = Object.create(null);
+  }
+  for (const su of ALL_SUITS) {
+    let n = 0;
+    let cap = 0;
+    for (const sl of slots) {
+      sl.allowed[su] = !sl.voids.has(su);
+      if (sl.allowed[su]) {
+        n++;
+        cap += Math.max(0, sl.need);
+      }
+    }
+    eligibility[su] = n;
+    capacity[su] = cap;
+  }
+
   for (let attempt = 0; attempt < 6; attempt++) {
     const remaining = slots.map((sl) => ({ ...sl, cards: [] }));
+    if (attempt > 0) {
+      for (const su of ALL_SUITS) {
+        let cap = 0;
+        for (const sl of remaining) if (sl.allowed[su]) cap += Math.max(0, sl.need);
+        capacity[su] = cap;
+      }
+    }
     const pool = unseen.slice();
     shuffleInPlace(pool, rng);
-
-    const eligibleCount = (c) => {
-      const es = cardSuit.get(c.id);
-      let n = 0;
-      for (const sl of remaining) if (!sl.voids.has(es)) n++;
-      return n;
-    };
-    pool.sort((a, b) => eligibleCount(a) - eligibleCount(b));
+    pool.sort((a, b) => eligibility[cardSuit.get(a.id)] - eligibility[cardSuit.get(b.id)]);
 
     let ok = true;
     for (const c of pool) {
       const es = cardSuit.get(c.id);
-      let totalCap = 0;
-      for (const sl of remaining) {
-        if (sl.cards.length < sl.need && !sl.voids.has(es)) {
-          totalCap += sl.need - sl.cards.length;
-        }
-      }
+      const totalCap = capacity[es];
       if (totalCap === 0) {
         ok = false;
         break;
       }
       let r = rng() * totalCap;
-      for (const sl of remaining) {
-        if (sl.cards.length < sl.need && !sl.voids.has(es)) {
+      for (let i = 0; i < remaining.length; i++) {
+        const sl = remaining[i];
+        if (sl.cards.length < sl.need && sl.allowed[es]) {
           r -= sl.need - sl.cards.length;
           if (r <= 0) {
             sl.cards.push(c);
+            for (let j = 0; j < ALL_SUITS.length; j++) {
+              const su = ALL_SUITS[j];
+              if (sl.allowed[su]) capacity[su]--;
+            }
             break;
           }
         }
       }
     }
-
     if (ok) {
       for (const sl of remaining) {
         if (sl.seat === -1) kitty = sl.cards;
@@ -528,7 +546,7 @@ function evalRemainingHands(hands, myTeam, kittyPts, ctx) {
         if (p === 11) val += 2.6;
         else if (p === 10) val += 1.0;
       }
-      const key = es + ":" + p;
+      const key = SUIT_BIT[es] * 1024 + p;
       const cnt = (rankCounts.get(key) || 0) + 1;
       rankCounts.set(key, cnt);
       if (cnt === 2) val += 1.8;
@@ -667,6 +685,160 @@ function simulateRollout(matchState, det, mySeat, firstMove, initVoidMasks, ctx,
       currentTrick = [];
       currentTurn = winnerSeat;
       tricksDone++;
+    }
+  }
+
+  const myTeam = mySeat % 2;
+  const dealerTeam = dealer % 2;
+  const amDealerTeam = myTeam === dealerTeam;
+
+  if (hands[0].length === 0 && currentTrick.length === 0 && lastTrick) {
+    const winPlay = lastTrick.plays.find((p) => p.seat === lastTrick.winnerSeat) || lastTrick.plays[0];
+    const outcome = computeHandOutcome({
+      teamLevels: matchState.teamLevels || [0, 0],
+      dealer,
+      defenderTrickPoints: defenderPoints,
+      kitty: det.kitty,
+      lastTrickWinnerSeat: lastTrick.winnerSeat,
+      lastTrickWinningCards: winPlay.cards,
+      levelRank,
+      trumpSuit,
+      numPlayers,
+      numDecks,
+    });
+    const defPts = outcome.totalDefenderPoints;
+    const ptDelta = amDealerTeam ? -defPts : defPts;
+    const winSign = outcome.winningTeam === myTeam ? 1 : -1;
+    const smoothWin = 35 * Math.tanh((defPts - bankThreshold) / 25) * (amDealerTeam ? -1 : 1);
+    return ptDelta + smoothWin + winSign * outcome.levelsGained * 12;
+  }
+
+  const ptDelta = amDealerTeam ? -defenderPoints : defenderPoints;
+  const leadBonus = currentTurn % 2 === myTeam ? 9 : -9;
+  let kittyPts = 0;
+  for (let i = 0; i < det.kitty.length; i++) kittyPts += ctx.getPts(det.kitty[i]);
+  const handVal = evalRemainingHands(hands, myTeam, kittyPts, ctx);
+  return ptDelta + leadBonus + handVal;
+}
+
+function* simulateRolloutSteps(matchState, det, mySeat, firstMove, initVoidMasks, ctx, maxTricks = 99) {
+  let pendingActions = 0;
+  const origH = matchState.hand;
+  const numPlayers = origH.hands.length;
+  const { levelRank, trumpSuit, dealer } = origH;
+  const allowThrows = !matchState.settings || matchState.settings.allowThrows !== false;
+  const numDecks = matchState.numDecks || (numPlayers === 6 ? 3 : 2);
+  const bankThreshold = numDecks === 3 ? 120 : 80;
+
+  const hands = det.hands.map((arr) => arr.slice());
+  const voidMasks = initVoidMasks.slice();
+  let currentTrick = origH.currentTrick.map((p) => ({ seat: p.seat, cards: p.cards }));
+  let currentTurn = origH.currentTurn;
+  let defenderPoints = origH.defenderPoints;
+  let lastTrick = null;
+  let tricksDone = 0;
+
+  const removeCards = (seat, cards) => {
+    const h = hands[seat];
+    if (cards.length === 1) {
+      const id = cards[0].id;
+      const idx = h.findIndex((c) => c.id === id);
+      if (idx >= 0) h.splice(idx, 1);
+      return;
+    }
+    const ids = new Set(cards.map((c) => c.id));
+    hands[seat] = h.filter((c) => !ids.has(c.id));
+  };
+
+  let isFirst = firstMove !== null;
+  while (hands[currentTurn].length > 0 && tricksDone < maxTricks) {
+    let cards;
+    if (isFirst) {
+      cards = firstMove;
+      isFirst = false;
+    } else if (currentTrick.length === 0) {
+      cards = fastChooseLead(hands[currentTurn], currentTurn, dealer, numPlayers, voidMasks, ctx);
+    } else {
+      cards = fastChooseFollow(hands[currentTurn], currentTrick, currentTurn, numPlayers, voidMasks, ctx);
+    }
+
+    if (currentTrick.length === 0 && cards.length > 1 && allowThrows) {
+      const leadInfo = validateLeadSelection(cards, hands[currentTurn], levelRank, trumpSuit);
+      if (leadInfo.isThrow) {
+        const res = resolveThrow(cards, currentTurn, hands, levelRank, trumpSuit);
+        if (res.failed) {
+          cards = res.finalCards;
+          if (currentTurn % 2 === dealer % 2) defenderPoints += 10;
+        }
+      }
+    }
+
+    if (currentTrick.length > 0) {
+      const ledSuit = ctx.getES(currentTrick[0].cards[0]);
+      for (let i = 0; i < cards.length; i++) {
+        if (ctx.getES(cards[i]) !== ledSuit) {
+          voidMasks[currentTurn] |= SUIT_BIT[ledSuit];
+          break;
+        }
+      }
+    }
+
+    removeCards(currentTurn, cards);
+    currentTrick.push({ seat: currentTurn, cards });
+    pendingActions++;
+
+    if (currentTrick.length < numPlayers) {
+      currentTurn = (currentTurn + 1) % numPlayers;
+    } else {
+      let winnerSeat;
+      let pts = 0;
+      if (currentTrick[0].cards.length === 1) {
+        const leadSuit = ctx.getES(currentTrick[0].cards[0]);
+        let winSeat = currentTrick[0].seat;
+        let winCard = currentTrick[0].cards[0];
+        let winPow = ctx.getPow(winCard);
+        let winTr = ctx.getTr(winCard);
+        pts = ctx.getPts(winCard);
+        for (let i = 1; i < numPlayers; i++) {
+          const p = currentTrick[i];
+          const c = p.cards[0];
+          pts += ctx.getPts(c);
+          const cTr = ctx.getTr(c);
+          const cPow = ctx.getPow(c);
+          const cSuit = ctx.getES(c);
+          if (winTr) {
+            if (cTr && cPow > winPow) {
+              winSeat = p.seat;
+              winPow = cPow;
+            }
+          } else {
+            if (cTr) {
+              winSeat = p.seat;
+              winPow = cPow;
+              winTr = true;
+            } else if (cSuit === leadSuit && cPow > winPow) {
+              winSeat = p.seat;
+              winPow = cPow;
+            }
+          }
+        }
+        winnerSeat = winSeat;
+      } else {
+        const ev = evaluateTrickWinner(currentTrick, levelRank, trumpSuit);
+        winnerSeat = ev.winnerSeat;
+        for (let i = 0; i < numPlayers; i++) {
+          for (const c of currentTrick[i].cards) pts += ctx.getPts(c);
+        }
+      }
+
+      if (winnerSeat % 2 !== dealer % 2) defenderPoints += pts;
+      lastTrick = { plays: currentTrick, winnerSeat };
+      currentTrick = [];
+      currentTurn = winnerSeat;
+      tricksDone++;
+      const cost = pendingActions + 2;
+      pendingActions = 0;
+      yield cost;
     }
   }
 
@@ -995,8 +1167,8 @@ export function createBurialSearch(matchState, seat, baseBurial, rng = Math.rand
   if (!h || !hand) return { done: true, result: baseBurial };
 
   const numPlayers = h.hands.length;
-  const { maxSamples = numPlayers === 6 ? 10 : 12, basePrior = 1.5 } = opts;
-  const cands = generateBurialCandidates(matchState, seat, baseBurial);
+  const { maxSamples = numPlayers === 6 ? 10 : 12, basePrior = 1.5, maxCandidates = 5, burialHorizon = 99 } = opts;
+  const cands = generateBurialCandidates(matchState, seat, baseBurial).slice(0, maxCandidates);
   if (cands.length <= 1) return { done: true, result: cands[0] || baseBurial };
 
   return {
@@ -1010,6 +1182,7 @@ export function createBurialSearch(matchState, seat, baseBurial, rng = Math.rand
     cands,
     ctx: makeFastCtx(h.levelRank, h.trumpSuit),
     initVoidMasks: new Int32Array(numPlayers),
+    effectiveHorizon: burialHorizon,
     maxSamples,
     basePrior,
     totals: new Float64Array(cands.length),
@@ -1062,7 +1235,7 @@ export function stepSearch(search, stepBudgetMs = 6) {
           hands: detBase.hands.map((arr, idx) => (idx === search.seat ? keptHand : arr)),
           kitty: buried,
         };
-        scores[k] = simulateRollout(fakeMatch, detK, search.seat, null, search.initVoidMasks, search.ctx, 99);
+        scores[k] = simulateRollout(fakeMatch, detK, search.seat, null, search.initVoidMasks, search.ctx, search.effectiveHorizon ?? 99);
       }
       for (let k = 0; k < search.cands.length; k++) search.totals[k] += scores[k];
       search.completedSamples++;
@@ -1072,6 +1245,80 @@ export function stepSearch(search, stepBudgetMs = 6) {
   if (search.completedSamples >= search.maxSamples) {
     search.done = true;
   }
+  return search.done;
+}
+
+/**
+ * Deterministic, clock-independent search for Workers. Each unit represents a
+ * simulated action or a bounded amount of sampling/evaluation work.
+ * Only completed, fully paired determinizations are used by finishSearch.
+ */
+function* deterministicSearchSteps(search) {
+  const h = search.matchState.hand;
+  while (search.completedSamples < search.maxSamples) {
+    let det;
+    if (search.kind === "play") {
+      det = sampleDeterminization(search.matchState, search.seat, search.tracker, search.rng);
+    } else {
+      det = sampleDeterminization(search.matchState, search.seat, search.tracker, search.rng, search.hand, []);
+    }
+    let remaining = 0;
+    for (const hand of h.hands) remaining += hand.length;
+    yield 3 + Math.ceil(remaining / 25);
+
+    const scores = new Float64Array(search.cands.length);
+    for (let k = 0; k < search.cands.length; k++) {
+      let it;
+      if (search.kind === "play") {
+        it = simulateRolloutSteps(search.matchState, det, search.seat, search.cands[k],
+          search.initVoidMasks, search.ctx, search.effectiveHorizon);
+      } else {
+        const buried = search.cands[k];
+        const buriedIds = new Set(buried.map((c) => c.id));
+        const keptHand = search.hand.filter((c) => !buriedIds.has(c.id));
+        const fakeMatch = {
+          ...search.matchState,
+          hand: { ...h, currentTurn: search.seat, currentTrick: [], defenderPoints: 0 },
+        };
+        const detK = {
+          hands: det.hands.map((arr, idx) => (idx === search.seat ? keptHand : arr)),
+          kitty: buried,
+        };
+        it = simulateRolloutSteps(fakeMatch, detK, search.seat, null,
+          search.initVoidMasks, search.ctx, search.effectiveHorizon);
+      }
+      while (true) {
+        const step = it.next();
+        if (step.done) {
+          scores[k] = step.value;
+          yield 2 + Math.ceil(remaining / 40);
+          break;
+        }
+        yield step.value;
+      }
+    }
+    for (let k = 0; k < scores.length; k++) search.totals[k] += scores[k];
+    search.completedSamples++;
+  }
+  search.done = true;
+}
+
+export const WORKER_STEP_UNITS = 128;
+
+export function stepSearchWork(search, budget = WORKER_STEP_UNITS) {
+  if (!search || search.done) return true;
+  if (!search.workIterator) search.workIterator = deterministicSearchSteps(search);
+  let used = 0;
+  while (!search.done && used < budget) {
+    const step = search.workIterator.next();
+    if (step.done) {
+      search.done = true;
+      delete search.workIterator;
+      break;
+    }
+    used += step.value;
+  }
+  search.lastWorkUnits = used;
   return search.done;
 }
 

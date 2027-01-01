@@ -91,7 +91,8 @@ export class ShengjiRoom extends DurableObject {
   async scheduleAlarm() {
     if (!this.room) return;
     const nextAt = getNextAlarmAt(this.room);
-    await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, nextAt));
+    const minimumDelay = this.room.timers?.botCommitAt != null ? 25 : 50;
+    await this.ctx.storage.setAlarm(Math.max(Date.now() + minimumDelay, nextAt));
   }
 
   broadcastState() {

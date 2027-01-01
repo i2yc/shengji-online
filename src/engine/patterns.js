@@ -15,9 +15,10 @@ import {
 export function extractGroups(cards, levelRank, trumpSuit) {
   const buckets = new Map();
   for (const c of cards) {
-    const key = `${c.suit}-${c.rank}`;
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(c);
+    const key = c.suit + "-" + c.rank;
+    const list = buckets.get(key);
+    if (list === undefined) buckets.set(key, [c]);
+    else list.push(c);
   }
   const triples = [];
   const pairs = [];
