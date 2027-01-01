@@ -14,8 +14,20 @@ import {
 import {
   chooseDeclaration,
   chooseKittyBurial,
+  chooseKittyBurialHeuristic,
   choosePlay,
+  choosePlayHeuristic,
+  createHardBurialSearch,
+  createHardPlaySearch,
+  finishSearch,
+  stepSearch,
 } from "../../src/ai/index.js";
+
+// Per-room in-memory time-sliced PIMC search state for Cloudflare Worker free-plan CPU safety (<= 10 ms/invocation)
+const BOT_SLICE_CPU_MS = 4.5;
+const BOT_SLICE_DELAY_MS = 60;
+const BOT_MAX_SLICES = 3;
+const pendingHardSearches = new WeakMap();
 
 export const SEAT_BOT_NAMES = [
   "电脑·南",
@@ -1023,7 +1035,37 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
       t.botActionAt = null;
       const dealer = room.match.hand.dealer;
       if (isBotControlled(room, dealer)) {
-        const buried = chooseKittyBurial(room.match, dealer, room.settings.difficulty);
+        let buried;
+        if (room.settings.difficulty === "hard") {
+          try {
+            let entry = pendingHardSearches.get(room);
+          const key = `bury:${room.match.hand.roundNumber}:${dealer}`;
+          if (!entry || entry.key !== key) {
+            entry = {
+              key,
+              slices: 0,
+              search: createHardBurialSearch(room.match, dealer, rng, {
+                maxSamples: room.numPlayers === 6 ? 10 : 12,
+              }),
+            };
+            pendingHardSearches.set(room, entry);
+          }
+          entry.slices++;
+          const done = stepSearch(entry.search, BOT_SLICE_CPU_MS);
+          if (!done && entry.slices < BOT_MAX_SLICES) {
+            t.botActionAt = now + BOT_SLICE_DELAY_MS;
+            return { changed: false, expired: false };
+          }
+          buried = finishSearch(entry.search);
+          pendingHardSearches.delete(room);
+          } catch (err) {
+            // Search failed: fall back to the heuristic burial so the game never stalls.
+            pendingHardSearches.delete(room);
+            buried = chooseKittyBurialHeuristic(room.match, dealer, "hard");
+          }
+        } else {
+          buried = chooseKittyBurial(room.match, dealer, room.settings.difficulty, rng);
+        }
         applyKittyBurial(room.match, buried);
         emitEvent(room, { type: "kitty_buried", dealer });
         scheduleIfBotTurn(room, now);
@@ -1038,7 +1080,38 @@ export function tickRoom(room, now = Date.now(), rng = Math.random) {
       t.botActionAt = null;
       const turn = room.match.hand.currentTurn;
       if (isBotControlled(room, turn)) {
-        const cards = choosePlay(room.match, turn, room.settings.difficulty, rng);
+        let cards;
+        if (room.settings.difficulty === "hard") {
+          try {
+            let entry = pendingHardSearches.get(room);
+          const key = `play:${room.match.hand.roundNumber}:${room.match.hand.playedTricks.length}:${room.match.hand.currentTrick.length}:${turn}`;
+          if (!entry || entry.key !== key) {
+            entry = {
+              key,
+              slices: 0,
+              search: createHardPlaySearch(room.match, turn, rng, {
+                maxSamples: room.numPlayers === 6 ? 18 : 20,
+                endgameCards: 6,
+              }),
+            };
+            pendingHardSearches.set(room, entry);
+          }
+          entry.slices++;
+          const done = stepSearch(entry.search, BOT_SLICE_CPU_MS);
+          if (!done && entry.slices < BOT_MAX_SLICES) {
+            t.botActionAt = now + BOT_SLICE_DELAY_MS;
+            return { changed: false, expired: false };
+          }
+          cards = finishSearch(entry.search);
+          pendingHardSearches.delete(room);
+          } catch (err) {
+            // Search failed: fall back to the heuristic play so the game never stalls.
+            pendingHardSearches.delete(room);
+            cards = choosePlayHeuristic(room.match, turn, "hard", rng);
+          }
+        } else {
+          cards = choosePlay(room.match, turn, room.settings.difficulty, rng);
+        }
         performPlay(room, turn, cards, now);
         changed = true;
       }
