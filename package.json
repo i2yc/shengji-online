@@ -1,10 +1,10 @@
 {
   "name": "shengji-online",
   "version": "1.0.0",
-  "description": "Multiplayer Chinese Sheng Ji (升级 / Tractor) online rooms — Judy Builds Apps",
+  "description": "Multiplayer Chinese Sheng Ji (\u5347\u7ea7 / Tractor) online rooms \u2014 Judy Builds Apps",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/roomLogic.test.js tests/rejoin.test.js tests/kick.test.js tests/sixPlayer.test.js tests/voiceSignaling.test.js tests/spectators.test.js tests/roomNames.test.js"
+    "test": "node --test tests/roomLogic.test.js tests/rejoin.test.js tests/kick.test.js tests/sixPlayer.test.js tests/voiceSignaling.test.js tests/spectators.test.js tests/roomNames.test.js tests/botPlay.test.js"
   },
   "author": "Judy Builds Apps",
   "license": "MIT"
